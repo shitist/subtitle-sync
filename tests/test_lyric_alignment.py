@@ -11,6 +11,7 @@ from lyric_alignment import PROFILE
 from lyric_alignment.core import (
     LineSpan, aggregate_phones, coarse_lines, decode_frames, make_targets,
     line_bounds, merge_refinement, normalize_roman, plan_windows, word_gap_mask, make_grouped_targets, acoustic_gap_costs,
+    merge_verified_onsets, stretched_lines,
 )
 from lyric_alignment.resources import safe_extract
 from lyric_alignment.workflow import cache_metadata, chinese_items, load_cache, load_coarse_cache, valid_result
@@ -20,6 +21,55 @@ from asr_models import LYRIC_MODEL
 
 
 class FrameAlignmentTests(unittest.TestCase):
+    def _check_onset(self, *, duration=16, early_word=False, missing_mora=False, tifa_start=12.8):
+        vocab = {"[PAD]": 0, "d": 1, "a": 2, "i": 3, "x": 4, "|": 5}
+        times = np.arange(920) * .02
+        values = np.full((len(times), len(vocab)), -6, dtype=np.float32)
+        values[:, 0] = 0
+
+        def set_sound(left, token):
+            values[left:left+5, 0] = -3
+            values[left:left+5, token] = -.1
+
+        for i in range(3):
+            if not (missing_mora and i == 2):
+                set_sound(640 + i*5, i+1)
+            if early_word:
+                set_sound(10 + i*5, i+1)
+
+        coarse = [LineSpan(0, .2, duration, "coarse"), LineSpan(1, 16.6, 18.2, "coarse")]
+        refined = [LineSpan(0, tifa_start, duration + .4, "refined")]
+        lines = merge_refinement(coarse, refined, 18.4)
+        checks, repairs = merge_verified_onsets(lines, coarse, {0: tifa_start}, [("da", "i"), ("x",)],
+                                               ["dai x", "x"], vocab, values, times, .02)
+        return lines, checks, repairs
+
+    def test_verified_onset_can_be_used_even_if_tifa_tail_is_rejected(self):
+        lines, checks, repairs = self._check_onset()
+        self.assertEqual(repairs, [{"line_id": 0, "old_start": .2, "start": 12.8, "end": 16}])
+        self.assertEqual(checks[0]["reason"], "repaired")
+        self.assertEqual((lines[0].start, lines[0].end, lines[1].start), (12.8, 16, 16.6))
+
+    def test_verified_onset_requires_evidence_for_every_mora_and_clear_improvement(self):
+        for kwargs, expected in [({"missing_mora": True}, "tifa_first_word_incomplete"),
+                                 ({"early_word": True}, "tifa_first_word_not_stronger")]:
+            with self.subTest(kwargs=kwargs):
+                lines, checks, repairs = self._check_onset(**kwargs)
+                self.assertEqual(repairs, [])
+                self.assertEqual(checks[0]["reason"], expected)
+                self.assertEqual(lines[0].start, .2)
+
+    def test_onset_recheck_leaves_normal_cues_alone(self):
+        lines, checks, repairs = self._check_onset(duration=5, tifa_start=3)
+        self.assertEqual((checks, repairs), ([], []))
+        self.assertEqual((lines[0].start, lines[0].end), (.2, 5))
+
+    def test_stretched_cue_gate_checks_absolute_and_relative_duration(self):
+        rows = [LineSpan(i, 0, length, "coarse") for i, length in enumerate([4, 4, 5, 9, 13])]
+        self.assertEqual(stretched_lines(rows), set())
+        rows.append(LineSpan(5, 0, 23, "coarse"))
+        self.assertEqual(stretched_lines(rows), {5})
+
     def test_repeated_identical_letters_are_distinct_targets_without_ctc_blank(self):
         values = np.log(np.array([[.99, .01]] * 4, dtype=np.float32))
         path = decode_frames(values, np.array([0, 0], dtype=np.int32), 1)
@@ -159,8 +209,19 @@ class RefinementContractTests(unittest.TestCase):
         lines = [LineSpan(i, i * 5.0 + 3, i * 5.0 + 5, "coarse") for i in range(50)]
         windows = plan_windows(lines, 260)
         self.assertEqual([i for window in windows for i in window.keep_ids], list(range(50)))
-        self.assertTrue(all(0 <= w.start < w.end <= 260 and w.end - w.start <= 50 for w in windows))
+        self.assertTrue(all(0 <= w.start < w.end <= 260 and w.end - w.start <= 24 for w in windows))
         self.assertTrue(all(set(w.keep_ids) <= set(w.context_ids) for w in windows))
+
+    def test_long_line_gets_its_own_window_with_padding(self):
+        lines = [LineSpan(0, 1, 3, "coarse"), LineSpan(1, 6, 34, "coarse"), LineSpan(2, 36, 39, "coarse")]
+        windows = plan_windows(lines, 60)
+        self.assertEqual([(w.start, w.end, w.context_ids, w.keep_ids) for w in windows],
+                         [(0, 5, (0,), (0,)), (4, 36, (1,), (1,)), (34, 41, (2,), (2,))])
+
+    def test_single_line_limit_includes_padding(self):
+        lines = [LineSpan(0, 5, 41, "coarse"), LineSpan(1, 50, 86.1, "coarse")]
+        windows = plan_windows(lines, 100)
+        self.assertEqual([(w.end - w.start, w.keep_ids) for w in windows], [(40., (0,))])
 
     def test_long_line_is_not_split_using_character_proportions(self):
         lines = [LineSpan(0, 1, 70, "coarse"), LineSpan(1, 80, 84, "coarse")]
@@ -281,6 +342,43 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(replay["lines"][0]["end"], 4)
             self.assertEqual(replay["assembly_replay_from"], old_profile)
             self.assertIsNone(load_cache(path, {"profile": PROFILE, "video": "different"}, 1))
+
+    def test_old_cache_retries_for_stretched_spans(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "alignment.json"
+            old_profiles = ("ja-mms-frame-tifa-local24-bounded-fp32-v4", "ja-mms-frame-tifa-local24-consensus-fp32-v5",
+                            "ja-mms-frame-tifa-local24-single40-consensus-fp32-v6")
+            for old_profile in old_profiles:
+                for end, reusable in [(8, True), (14, False), (34, False), (48, False)]:
+                    with self.subTest(profile=old_profile, end=end):
+                        row = LineSpan(0, 6, end, "coarse_only").record()
+                        from lyric_alignment import LEGACY_COARSE_PROFILE
+                        from lyric_alignment.resources import MMS_REVISION
+                        result = {"profile": old_profile, "coarse_profile": LEGACY_COARSE_PROFILE,
+                                  "models": {"coarse_revision": MMS_REVISION}, "duration": 60, "coarse": [row],
+                                  "refinement": [], "lines": [row]}
+                        path.write_text(json.dumps({"metadata": {"profile": old_profile, "video": "same"},
+                                                    "acoustic_alignment": result}), encoding="utf-8")
+                        cached = load_cache(path, {"profile": PROFILE, "video": "same"}, 1)
+                        self.assertEqual(cached is not None, reusable)
+                        coarse = load_coarse_cache(path, {"profile": PROFILE, "video": "same"})
+                        self.assertEqual(coarse is not None, reusable)
+
+    def test_same_profile_cache_needs_trace_for_stretched_lines(self):
+        from lyric_alignment import COARSE_PROFILE
+        from lyric_alignment.resources import MMS_REVISION
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "alignment.json"
+            metadata = {"profile": PROFILE}
+            row = LineSpan(0, 2, 12, "coarse_only").record()
+            result = {"profile": PROFILE, "coarse_profile": COARSE_PROFILE,
+                      "models": {"coarse_revision": MMS_REVISION}, "duration": 20, "coarse": [row], "lines": [row]}
+            for known in (False, True):
+                if known:
+                    result["mms_onset_checks"] = [{"line_id": 0, "reason": "word_gap_below_2_seconds"}]
+                path.write_text(json.dumps({"metadata": metadata, "acoustic_alignment": result}), encoding="utf-8")
+                self.assertEqual(load_cache(path, metadata, 1) is not None, known)
+                self.assertIsNone(load_coarse_cache(path, metadata))
 
     def test_bilingual_count_mismatch_fails_before_model_inference(self):
         with tempfile.TemporaryDirectory() as temp:

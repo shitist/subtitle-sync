@@ -13,7 +13,7 @@ import numpy as np
 from . import PROFILE, COARSE_PROFILE
 from .core import (
     LineSpan, aggregate_phones, coarse_lines, decode_frames, make_targets,
-    line_bounds, merge_refinement, normalize_roman, plan_windows,
+    line_bounds, merge_refinement, merge_verified_onsets, normalize_roman, plan_windows, stretched_lines,
 )
 from .resources import MMS_REPO, MMS_REVISION, TIFA_COMMIT, prepare_mms, prepare_tifa
 
@@ -413,10 +413,13 @@ def align_audio(audio_path: Path, source_lines: list[str], progress=None, *, coa
                 "pronunciation_issues": pronunciation_issues, "lines": [line.record() for line in lines]}
     mms_path = prepare_mms()
     coarse = None
+    onset_data = None
+    number_readings = []
     if coarse_cache and coarse_cache.get("romanized_lines") == roman_lines and abs(coarse_cache.get("duration", -1) - duration) < 0.001:
         try:
             candidate = [LineSpan(**item) for item in coarse_cache["coarse"]]
-            if len(candidate) == len(source_lines) and all(item.line_id == i and item.start is not None and item.end is not None
+            if len(candidate) == len(source_lines) and not stretched_lines(candidate) and all(
+                    item.line_id == i and item.start is not None and item.end is not None
                     and 0 <= item.start < item.end <= duration + 0.05 for i, item in enumerate(candidate)):
                 coarse = candidate
                 print("    复用整曲声学定位缓存", flush=True)
@@ -431,17 +434,17 @@ def align_audio(audio_path: Path, source_lines: list[str], progress=None, *, coa
         targets, owners = make_targets(roman_lines, vocab, allow_empty=True)
         path = decode_frames(values, targets, vocab["[PAD]"])
         coarse = coarse_lines(path, owners, values, targets, times, frame_step, len(source_lines))
-        del path
-        if not has_numbers:
-            del values
-    backend = vocabulary = audio48 = None
-    number_readings = []
-    if has_numbers:
-        number_readings = select_number_readings(values, times, vocab, words_by_line, coarse, progress)
-        roman_lines = [normalize_roman(" ".join(_roman_word(word) for word in words)) for words in words_by_line]
-        targets, owners = make_targets(roman_lines, vocab, allow_empty=True)
-        path = decode_frames(values, targets, vocab["[PAD]"])
-        coarse = coarse_lines(path, owners, values, targets, times, frame_step, len(source_lines))
+        if has_numbers:
+            number_readings = select_number_readings(values, times, vocab, words_by_line, coarse, progress)
+            roman_lines = [normalize_roman(" ".join(_roman_word(word) for word in words)) for words in words_by_line]
+            targets, owners = make_targets(roman_lines, vocab, allow_empty=True)
+            path = decode_frames(values, targets, vocab["[PAD]"])
+            coarse = coarse_lines(path, owners, values, targets, times, frame_step, len(source_lines))
+        if stretched_lines(coarse):
+            missing_onsets = {item["line_id"] for item in pronunciation_issues if item["missing_start"]}
+            first_word_units = [roman_units(words[0]) if words and i not in missing_onsets else ()
+                                for i, words in enumerate(words_by_line)]
+            onset_data = (first_word_units, roman_lines, vocab, values, times, frame_step)
         del values, path
     _mark_pronunciation_issues(coarse, pronunciation_issues)
     base_result = {
@@ -457,15 +460,27 @@ def align_audio(audio_path: Path, source_lines: list[str], progress=None, *, coa
     windows = plan_windows(coarse, duration)
     del audio16
     gc.collect()
-    if backend is None:
-        backend, vocabulary, _ = _load_tifa(source, model_dir)
-        audio48 = read_audio(audio_path, backend.sample_rate)
+    backend, vocabulary, _ = _load_tifa(source, model_dir)
+    audio48 = read_audio(audio_path, backend.sample_rate)
     refined = []
     window_records = []
+    tifa_starts = {}
     for index, window in enumerate(windows):
         try:
             rows, phones, agreement = _refine_window(backend, vocabulary, audio48, words_by_line, window, coarse)
             refined.extend(rows)
+            if onset_data is not None:
+                first_phone = {}
+                for phone in phones:
+                    if phone["line_id"] in window.keep_ids:
+                        first_phone.setdefault(phone["line_id"], phone)
+                for row in rows:
+                    phone = first_phone.get(row.line_id)
+                    if row.start is not None:
+                        tifa_starts[row.line_id] = row.start
+                    elif phone is not None and phone["start"] < phone["end"]:
+                        # The sentence may have lost only its final phone.
+                        tifa_starts[row.line_id] = phone["start"]
             window_records.append({"start": window.start, "end": window.end, "lines": list(window.keep_ids),
                                    "agreement": agreement, "phones": phones})
         except (ValueError, RuntimeError) as error:
@@ -473,9 +488,12 @@ def align_audio(audio_path: Path, source_lines: list[str], progress=None, *, coa
             print(f"    精对齐窗口 {index + 1} 失败: {error}", flush=True)
         progress("逐句精对齐", index + 1, len(windows))
     result = merge_refinement(coarse, refined, duration)
+    onset_checks, onset_repairs = (merge_verified_onsets(result, coarse, tifa_starts, *onset_data)
+                                  if onset_data is not None else ([], []))
     _mark_pronunciation_issues(result, pronunciation_issues)
     return {
         **base_result,
+        "mms_onset_checks": onset_checks, "mms_onset_repairs": onset_repairs,
         "refinement": [item.record() for item in refined],
         "lines": [item.record() for item in result], "windows": window_records,
     }

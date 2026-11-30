@@ -1,7 +1,7 @@
 """Timeline, decoding and line ownership. No ASR or reference subtitles here."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import math
 import re
 import unicodedata
@@ -120,7 +120,7 @@ def acoustic_gap_costs(path: np.ndarray, target: np.ndarray, group_gaps: np.ndar
 
 def decode_frames(log_probs: np.ndarray, target: np.ndarray, gap_id: int,
                   gap_allowed: np.ndarray | None = None,
-                  gap_costs: np.ndarray | None = None) -> np.ndarray:
+                  gap_costs: np.ndarray | None = None, *, start_by: int | None = None) -> np.ndarray:
     """Frame-supervised monotonic FA, not CTC collapse.
 
     Label states may follow identical labels directly. Optional gap states keep
@@ -142,10 +142,11 @@ def decode_frames(log_probs: np.ndarray, target: np.ndarray, gap_id: int,
         raise ValueError("无效的词间空档约束")
     if costs.shape != allowed.shape or not np.isfinite(costs).all() or np.any(costs < 0):
         raise ValueError("无效的词内空档代价")
-    return njit(cache=True)(_frame_viterbi)(values, target, gap_id, allowed, costs)
+    deadline = len(values) - 1 if start_by is None else int(start_by)
+    return njit(cache=True)(_frame_viterbi)(values, target, gap_id, allowed, costs, deadline)
 
 
-def _frame_viterbi(values, target, gap_id, gap_allowed, gap_costs):
+def _frame_viterbi(values, target, gap_id, gap_allowed, gap_costs, start_deadline):
     frames, _ = values.shape
     count = len(target)
     states = count * 2 + 1  # gap_0, label_0, gap_1, label_1, ... gap_N
@@ -159,7 +160,7 @@ def _frame_viterbi(values, target, gap_id, gap_allowed, gap_costs):
                 continue
             best = previous[s]
             step = 0
-            if s > 0 and previous[s - 1] > best:
+            if s > 0 and (s != 1 or t <= start_deadline) and previous[s - 1] > best:
                 best, step = previous[s - 1], 1
             # Gap states cannot skip required label states; label states may skip optional gaps.
             if s % 2 and s > 1 and previous[s - 2] > best:
@@ -196,13 +197,113 @@ def coarse_lines(path, owners, probabilities, target, frame_times, frame_step, c
     return result
 
 
-def plan_windows(lines: list[LineSpan], duration: float, max_seconds: float = 24.0, padding: float = 2.0) -> list[Window]:
+def stretched_lines(lines: list[LineSpan]) -> set[int]:
+    durations = {row.line_id: row.end - row.start for row in lines
+                 if row.start is not None and row.end is not None and row.end > row.start}
+    if not durations:
+        return set()
+    # The lower median keeps a single long outlier from setting the scale in short clips.
+    ordered = sorted(durations.values())
+    threshold = max(8.0, 3.0 * ordered[(len(ordered) - 1) // 2]) if len(ordered) > 1 else 8.0
+    return {line_id for line_id, duration in durations.items() if duration >= threshold}
+
+
+def _score_opening_word(values, times, step, word, mora_ends, blank_id, onset, lower, upper):
+    """Score the same word at a specific onset without rewarding background frames."""
+    left = int(np.searchsorted(times, max(lower, onset - .22)))
+    right = int(np.searchsorted(times, min(upper, onset + 2.6)))
+    deadline = int(np.searchsorted(times, onset + .22, side="right")) - left - 1
+    if right - left < len(word) or deadline < 0:
+        return {"score": 0.0, "complete": False, "reason": "word_window_too_short"}
+    frames = values[left:right]
+    relative = frames - frames.max(axis=1, keepdims=True)
+    # Gap frames receive a flat zero. In particular, weak letters no longer win
+    # just because MMS also assigned a low blank probability to the accompaniment.
+    local = relative + math.log(2.0)
+    local[:, blank_id] = 0.0
+    allowed = np.zeros(len(word) + 1, dtype=bool)
+    allowed[0] = allowed[mora_ends] = True
+    costs = np.full(len(word) + 1, step * 10, dtype=np.float32)
+    costs[[0, -1]] = 0
+    path = decode_frames(local, word, blank_id, allowed, costs, start_by=deadline)
+    at = np.flatnonzero(path >= 0)
+    positions = path[at]
+    letter_margin = relative[at, word[positions]]
+    peak_margin = np.full(len(word), -np.inf)
+    peak_probability = np.full(len(word), -np.inf)
+    np.maximum.at(peak_margin, positions, letter_margin)
+    np.maximum.at(peak_probability, positions, frames[at, word[positions]])
+    supported = at[letter_margin >= math.log(0.5)]
+    support_edges = np.r_[at[0] - 1, supported, at[-1] + 1]
+    max_weak_gap = float((np.diff(support_edges) - 1).max() * step)
+    score = float(np.exp(np.mean(peak_probability)))
+    mora_scores = [float(np.exp(np.mean(peak_probability[a:b])))
+                   for a, b in zip(np.r_[0, mora_ends[:-1]], mora_ends)]
+    # A sound can be well supported even when another label has a higher score
+    # on the same frame. Require acoustic evidence for each mora independently.
+    complete = (score >= .12 and bool(len(supported)) and max_weak_gap <= .45
+                and float(peak_margin.min()) >= math.log(.25)
+                and min(mora_scores) >= .08)
+    return {"score": score, "complete": complete,
+            "word_start": float(times[left + at[0]]), "word_end": float(times[left + at[-1]] + step),
+            "weak_gap": max_weak_gap, "letter_support": np.exp(peak_margin).tolist(), "mora_scores": mora_scores}
+
+
+def merge_verified_onsets(lines, coarse, tifa_starts, first_word_units, roman_lines, vocab,
+                          values, times, step):
+    """Only override the start of stretched cues with independently supported first words."""
+    checks, repairs = [], []
+    for index in sorted(stretched_lines(coarse)):
+        base, selected = coarse[index], lines[index]
+        proposed = tifa_starts.get(index)
+        check = {"line_id": index, "coarse_start": base.start, "coarse_end": base.end, "tifa_start": proposed}
+        checks.append(check)
+        if proposed is None:
+            check["reason"] = "no_tifa_onset"
+            continue
+        lower = next((r.end for r in reversed(lines[:index]) if r.end is not None), 0.0)
+        if (selected.start is None or selected.end is None or proposed < lower
+                or proposed >= selected.end or proposed <= selected.start + .25):
+            check["reason"] = "no_later_onset_inside_current_subtitle"
+            continue
+        units = [unit for unit in first_word_units[index] if unit]
+        opening = roman_lines[index].split()[0] if roman_lines[index] else ""
+        breaks = np.cumsum([len(unit) for unit in units])
+        if len(opening) < 2 or len(opening) not in breaks:
+            check["reason"] = "missing_first_word_reading"
+            continue
+        breaks = breaks[breaks <= len(opening)]
+        if "".join(units[:len(breaks)]) != opening:
+            check["reason"] = "first_word_reading_mismatch"
+            continue
+        word = np.asarray([vocab[char] for char in opening], dtype=np.int32)
+        blank_id = vocab["[PAD]"]
+        old = _score_opening_word(values, times, step, word, breaks, blank_id, base.start, lower, selected.end)
+        new = _score_opening_word(values, times, step, word, breaks, blank_id, proposed, lower, selected.end)
+        check.update(first_word=opening, mms_word=old, tifa_word=new)
+        if not new["complete"]:
+            check["reason"] = "tifa_first_word_incomplete"
+            continue
+        if new["score"] < old["score"] * 1.35:
+            check["reason"] = "tifa_first_word_not_stronger"
+            continue
+        lines[index] = replace(selected, start=proposed, flags=[*selected.flags, "tifa_onset_verified"])
+        check["reason"] = "repaired"
+        repairs.append({"line_id": index, "old_start": selected.start, "start": proposed, "end": selected.end})
+    return checks, repairs
+
+
+GROUP_WINDOW_SECONDS = 24.0
+SINGLE_LINE_WINDOW_SECONDS = 40.0
+
+
+def plan_windows(lines: list[LineSpan], duration: float, max_seconds: float = GROUP_WINDOW_SECONDS,
+                 padding: float = 2.0, *, single_line_max_seconds: float = SINGLE_LINE_WINDOW_SECONDS) -> list[Window]:
     """Keep each line once; add whole neighboring lines only when they fit.
 
-    Never split a line's text using guessed time proportions. An overlong line
-    stays coarse-only and is explicitly flagged by the caller.
+    A line beyond the group budget gets its own larger, bounded window.
     """
-    if not 0 < max_seconds <= 55 or padding < 0:
+    if not 0 < max_seconds <= 55 or not 0 < single_line_max_seconds <= 55 or padding < 0:
         raise ValueError("精对齐窗口必须不超过 55 秒")
     valid = [line for line in lines if line.start is not None and line.end is not None]
     windows = []
@@ -213,6 +314,9 @@ def plan_windows(lines: list[LineSpan], duration: float, max_seconds: float = 24
         left = max(0.0, valid[first].start - padding)
         right = min(duration, valid[first].end + padding)
         if right - left > max_seconds:
+            if right - left <= single_line_max_seconds:
+                line_ids = (valid[first].line_id,)
+                windows.append(Window(left, right, line_ids, line_ids))
             position += 1
             continue
         while last + 1 < len(valid):

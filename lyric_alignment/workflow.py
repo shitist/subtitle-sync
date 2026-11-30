@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from . import PROFILE, COARSE_PROFILE
+from . import PROFILE, COARSE_PROFILE, LEGACY_COARSE_PROFILE
 from .resources import MMS_REVISION, TIFA_COMMIT
 
 SCHEMA = 1
@@ -60,22 +60,45 @@ def valid_result(result: dict, count: int) -> bool:
         return False
 
 
+_PROFILE_V4 = "ja-mms-frame-tifa-local24-bounded-fp32-v4"
+_PROFILE_V5 = "ja-mms-frame-tifa-local24-consensus-fp32-v5"
+_PROFILE_V6 = "ja-mms-frame-tifa-local24-single40-consensus-fp32-v6"
+_PROFILE_V7 = "ja-mms-onset-repair-tifa-local24-single40-consensus-fp32-v7"
+
+
+def _missing_onset_checks(result: dict) -> bool:
+    if "mms_onset_checks" in result:
+        return False
+    from .core import LineSpan, stretched_lines
+    return bool(result.get("mms_onset_repairs") or
+                stretched_lines([LineSpan(**row) for row in result.get("coarse", [])]))
+
+
 def load_cache(path: Path, expected: dict, count: int) -> dict | None:
     try:
         saved = json.loads(path.read_text(encoding="utf-8"))
         result = saved["acoustic_alignment"]
-        if saved["metadata"] == expected and result["profile"] == PROFILE and valid_result(result, count):
+        if (saved["metadata"] == expected and result["profile"] == PROFILE and valid_result(result, count)
+                and not _missing_onset_checks(result)):
             return result
-        # v4 acoustic and phoneme evidence is compatible with v5 assembly.
-        if result.get("profile") == "ja-mms-frame-tifa-local24-bounded-fp32-v4" and "refinement" in result:
+        old_profile = result.get("profile")
+        if old_profile in (_PROFILE_V4, _PROFILE_V5, _PROFILE_V6, _PROFILE_V7) and saved["metadata"].get("profile") == old_profile:
             old = {k: v for k, v in saved["metadata"].items() if k != "profile"}
             new = {k: v for k, v in expected.items() if k != "profile"}
             if old == new:
-                from .core import LineSpan, merge_refinement
-                assembled = merge_refinement([LineSpan(**row) for row in result["coarse"]],
-                    [LineSpan(**row) for row in result["refinement"]], result["duration"])
-                result = {**result, "profile": PROFILE, "assembly_replay_from": result["profile"],
-                          "lines": [row.record() for row in assembled]}
+                from .core import GROUP_WINDOW_SECONDS, LineSpan, merge_refinement, plan_windows, stretched_lines
+                coarse = [LineSpan(**row) for row in result["coarse"]]
+                duration = result["duration"]
+                if result.get("mms_onset_repairs") or stretched_lines(coarse):
+                    return None  # Repair needs the original letter-level MMS evidence.
+                if old_profile in (_PROFILE_V4, _PROFILE_V5) and any(window.end - window.start > GROUP_WINDOW_SECONDS
+                                                                       for window in plan_windows(coarse, duration)):
+                    return None  # The old run never attempted these newly eligible windows.
+                result = {**result, "profile": PROFILE, "coarse_profile": COARSE_PROFILE,
+                          "mms_onset_repairs": [], "mms_onset_checks": []}
+                if old_profile == _PROFILE_V4:
+                    assembled = merge_refinement(coarse, [LineSpan(**row) for row in result["refinement"]], duration)
+                    result.update(assembly_replay_from=old_profile, lines=[row.record() for row in assembled])
                 if valid_result(result, count):
                     return result
     except (OSError, ValueError, KeyError, TypeError):
@@ -90,11 +113,17 @@ def load_coarse_cache(path: Path, expected: dict) -> dict | None:
         old = {k: v for k, v in saved["metadata"].items() if k != "profile"}
         new = {k: v for k, v in expected.items() if k != "profile"}
         result = saved["acoustic_alignment"]
-        compatible = result.get("coarse_profile") == COARSE_PROFILE or result.get("profile") in {
+        if old != new or result["models"]["coarse_revision"] != MMS_REVISION:
+            return None
+        if result.get("coarse_profile") == COARSE_PROFILE:
+            from .core import LineSpan, stretched_lines
+            return None if stretched_lines([LineSpan(**row) for row in result["coarse"]]) else result
+        if result.get("coarse_profile") == LEGACY_COARSE_PROFILE or result.get("profile") in {
             "ja-mms-frame-tifa-local-fp32-v2", "ja-mms-frame-tifa-local-bounded-fp32-v3",
-        }
-        if old == new and compatible and result["models"]["coarse_revision"] == MMS_REVISION:
-            return result
+        }:
+            from .core import LineSpan, stretched_lines
+            if not stretched_lines([LineSpan(**row) for row in result["coarse"]]):
+                return result
     except (OSError, ValueError, KeyError, TypeError):
         pass
     return None
