@@ -64,6 +64,7 @@ _PROFILE_V4 = "ja-mms-frame-tifa-local24-bounded-fp32-v4"
 _PROFILE_V5 = "ja-mms-frame-tifa-local24-consensus-fp32-v5"
 _PROFILE_V6 = "ja-mms-frame-tifa-local24-single40-consensus-fp32-v6"
 _PROFILE_V7 = "ja-mms-onset-repair-tifa-local24-single40-consensus-fp32-v7"
+_PROFILE_V8 = "ja-mms-tifa-local24-single40-verified-onset-fp32-v8"
 
 
 def _missing_onset_checks(result: dict) -> bool:
@@ -82,7 +83,7 @@ def load_cache(path: Path, expected: dict, count: int) -> dict | None:
                 and not _missing_onset_checks(result)):
             return result
         old_profile = result.get("profile")
-        if old_profile in (_PROFILE_V4, _PROFILE_V5, _PROFILE_V6, _PROFILE_V7) and saved["metadata"].get("profile") == old_profile:
+        if old_profile in (_PROFILE_V4, _PROFILE_V5, _PROFILE_V6, _PROFILE_V7, _PROFILE_V8) and saved["metadata"].get("profile") == old_profile:
             old = {k: v for k, v in saved["metadata"].items() if k != "profile"}
             new = {k: v for k, v in expected.items() if k != "profile"}
             if old == new:
@@ -95,7 +96,8 @@ def load_cache(path: Path, expected: dict, count: int) -> dict | None:
                                                                        for window in plan_windows(coarse, duration)):
                     return None  # The old run never attempted these newly eligible windows.
                 result = {**result, "profile": PROFILE, "coarse_profile": COARSE_PROFILE,
-                          "mms_onset_repairs": [], "mms_onset_checks": []}
+                          "mms_onset_repairs": [], "mms_onset_checks": [],
+                          "level_onset_repairs": [], "level_onset_checks": [], "level_onset_seconds": 0.0}
                 if old_profile == _PROFILE_V4:
                     assembled = merge_refinement(coarse, [LineSpan(**row) for row in result["refinement"]], duration)
                     result.update(assembly_replay_from=old_profile, lines=[row.record() for row in assembled])

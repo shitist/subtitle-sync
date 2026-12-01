@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 import re
 import sys
+from time import perf_counter
 import unicodedata
 
 import numpy as np
@@ -16,6 +17,7 @@ from .core import (
     line_bounds, merge_refinement, merge_verified_onsets, normalize_roman, plan_windows, stretched_lines,
 )
 from .resources import MMS_REPO, MMS_REVISION, TIFA_COMMIT, prepare_mms, prepare_tifa
+from .onset_levels import frame_levels, merge_level_onsets
 
 
 def check_runtime() -> None:
@@ -414,6 +416,8 @@ def align_audio(audio_path: Path, source_lines: list[str], progress=None, *, coa
     mms_path = prepare_mms()
     coarse = None
     onset_data = None
+    level_data = None
+    level_seconds = 0.0
     number_readings = []
     if coarse_cache and coarse_cache.get("romanized_lines") == roman_lines and abs(coarse_cache.get("duration", -1) - duration) < 0.001:
         try:
@@ -445,6 +449,11 @@ def align_audio(audio_path: Path, source_lines: list[str], progress=None, *, coa
             first_word_units = [roman_units(words[0]) if words and i not in missing_onsets else ()
                                 for i, words in enumerate(words_by_line)]
             onset_data = (first_word_units, roman_lines, vocab, values, times, frame_step)
+            then = perf_counter()
+            prefix_units = [[unit for word in words[:4] for unit in roman_units(word)] if i not in missing_onsets else []
+                            for i, words in enumerate(words_by_line)]
+            level_data = (prefix_units, roman_lines, vocab, values, times, frame_step, frame_levels(audio16, times, frame_step))
+            level_seconds = perf_counter() - then
         del values, path
     _mark_pronunciation_issues(coarse, pronunciation_issues)
     base_result = {
@@ -490,10 +499,16 @@ def align_audio(audio_path: Path, source_lines: list[str], progress=None, *, coa
     result = merge_refinement(coarse, refined, duration)
     onset_checks, onset_repairs = (merge_verified_onsets(result, coarse, tifa_starts, *onset_data)
                                   if onset_data is not None else ([], []))
+    then = perf_counter()
+    level_checks, level_repairs = (merge_level_onsets(result, coarse, tifa_starts, *level_data)
+                                  if level_data is not None else ([], []))
+    level_seconds += perf_counter() - then
     _mark_pronunciation_issues(result, pronunciation_issues)
     return {
         **base_result,
         "mms_onset_checks": onset_checks, "mms_onset_repairs": onset_repairs,
+        "level_onset_checks": level_checks, "level_onset_repairs": level_repairs,
+        "level_onset_seconds": round(level_seconds, 3),
         "refinement": [item.record() for item in refined],
         "lines": [item.record() for item in result], "windows": window_records,
     }

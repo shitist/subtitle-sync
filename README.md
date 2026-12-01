@@ -9,7 +9,7 @@
 
 ## 下载 Release 直接使用（推荐）
 
-1. 在本仓库的 **Releases** 页面下载 `SubtitleSync-v0.3.3.exe`。
+1. 在本仓库的 **Releases** 页面下载 `SubtitleSync-v0.3.4.exe`。
 2. 双击下载的 EXE 打开界面，无需安装或解压。
 3. 选择“MV 歌词打轴”或“视频自动字幕”，拖入文件后开始。
 

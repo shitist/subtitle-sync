@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, replace
+from functools import lru_cache
 import math
 import re
 import unicodedata
@@ -127,7 +128,6 @@ def decode_frames(log_probs: np.ndarray, target: np.ndarray, gap_id: int,
     intro/interlude/silence independent of caption duration. Every target label
     is visited; no implicit text deletion or duration-based interpolation.
     """
-    from numba import njit
     values = np.ascontiguousarray(log_probs, dtype=np.float32)
     target = np.ascontiguousarray(target, dtype=np.int32)
     allowed = (np.ones(len(target) + 1, dtype=np.bool_) if gap_allowed is None
@@ -143,7 +143,13 @@ def decode_frames(log_probs: np.ndarray, target: np.ndarray, gap_id: int,
     if costs.shape != allowed.shape or not np.isfinite(costs).all() or np.any(costs < 0):
         raise ValueError("无效的词内空档代价")
     deadline = len(values) - 1 if start_by is None else int(start_by)
-    return njit(cache=True)(_frame_viterbi)(values, target, gap_id, allowed, costs, deadline)
+    return _compiled_frame_viterbi()(values, target, gap_id, allowed, costs, deadline)
+
+
+@lru_cache(maxsize=1)
+def _compiled_frame_viterbi():
+    from numba import njit
+    return njit(cache=True)(_frame_viterbi)
 
 
 def _frame_viterbi(values, target, gap_id, gap_allowed, gap_costs, start_deadline):
@@ -208,7 +214,7 @@ def stretched_lines(lines: list[LineSpan]) -> set[int]:
     return {line_id for line_id, duration in durations.items() if duration >= threshold}
 
 
-def _score_opening_word(values, times, step, word, mora_ends, blank_id, onset, lower, upper):
+def _score_opening_word(values, times, step, word, mora_ends, blank_id, onset, lower, upper, *, levels=None):
     """Score the same word at a specific onset without rewarding background frames."""
     left = int(np.searchsorted(times, max(lower, onset - .22)))
     right = int(np.searchsorted(times, min(upper, onset + 2.6)))
@@ -244,9 +250,17 @@ def _score_opening_word(values, times, step, word, mora_ends, blank_id, onset, l
     complete = (score >= .12 and bool(len(supported)) and max_weak_gap <= .45
                 and float(peak_margin.min()) >= math.log(.25)
                 and min(mora_scores) >= .08)
-    return {"score": score, "complete": complete,
-            "word_start": float(times[left + at[0]]), "word_end": float(times[left + at[-1]] + step),
-            "weak_gap": max_weak_gap, "letter_support": np.exp(peak_margin).tolist(), "mora_scores": mora_scores}
+    result = {"score": score, "complete": complete,
+              "word_start": float(times[left + at[0]]), "word_end": float(times[left + at[-1]] + step),
+              "weak_gap": max_weak_gap, "letter_support": np.exp(peak_margin).tolist(), "mora_scores": mora_scores}
+    if levels is not None:
+        unit_levels = []
+        for a, b in zip(np.r_[0, mora_ends[:-1]], mora_ends):
+            evidence = at[(positions >= a) & (positions < b) & (letter_margin >= math.log(.25))]
+            if len(evidence):
+                unit_levels.append(float(np.median(levels[left + evidence])))
+        result["level_dbfs"] = float(np.median(unit_levels)) if unit_levels else None
+    return result
 
 
 def merge_verified_onsets(lines, coarse, tifa_starts, first_word_units, roman_lines, vocab,
