@@ -1,77 +1,35 @@
 # 日语歌曲字幕对轴工具
 
-支持两种处理模式：
+支持两种功能：为日语 MV 的中文歌词打轴，以及自动生成视频原语言字幕。字幕可导出为 SRT 或烧入视频。
 
-- **MV 歌词打轴**：需提供逐行对应的中日歌词。
-- **视频自动字幕**：无需原稿，供直播切片等视频使用。
+## 下载与启动
 
-可以生成 SRT 或直接生成嵌入硬字幕的视频，本工具无自动翻译功能。
+**[下载 Windows 版 SubtitleSync-v0.3.4.exe](https://github.com/shitist/subtitle-sync/releases/download/v0.3.4/SubtitleSync-v0.3.4.exe)** · [查看发布记录](https://github.com/shitist/subtitle-sync/releases)
 
-## 下载 Release 直接使用（推荐）
+无需安装和解压，打开 EXE 即可使用。音频处理依赖单独安装到 Python 环境，首次使用会下载所选模型。
 
-1. 在本仓库的 **Releases** 页面下载 `SubtitleSync-v0.3.4.exe`。
-2. 双击下载的 EXE 打开界面，无需安装或解压。
-3. 选择“MV 歌词打轴”或“视频自动字幕”，拖入文件后开始。
+| 处理模式 | 需要提供 | 字幕语言 | 运行环境 |
+|---|---|---|---|
+| MV 歌词打轴 | 视频、逐行对应的中日歌词 | **中文** | 歌词声学对齐用 `.venv-align`；WhisperX 用 `.venv-whisperx` |
+| 视频自动字幕 | 视频 | 视频原语言 | `.venv-whisperx` |
 
-EXE 仅包含GUI、处理脚本和 Noto 字体。
-音频处理依赖安装在 Python 环境中，安装命令见下方对应路线。模型首次使用时会自动下载到本地。
+## 安装运行依赖
 
-## 从源码运行
+需要 **Python 3.12** 和 **FFmpeg**。按上表选择对应的环境。
 
-安装 Python 3.12，在项目目录执行：
+- **使用 EXE**：从 [Release 的源码压缩包](https://github.com/shitist/subtitle-sync/releases/tag/v0.3.4) 取出所需的 `requirements-*.txt`，放到 EXE 同目录，在该目录运行下方命令。
+- **使用源码**：在项目目录运行下方命令。
+
+### 歌词声学对齐（MMS＋TIFA）
 
 ```powershell
-py -3.12 -m venv .venv-gui
-.\.venv-gui\Scripts\python.exe -m pip install -r requirements-gui.txt
-.\.venv-gui\Scripts\python.exe subtitle_sync_gui.py
+py -3.12 -m venv .venv-align
+.\.venv-align\Scripts\python.exe -X utf8 -m pip install -r requirements-align.txt
 ```
 
-再按使用的路线安装 `.venv-align` 或 `.venv-whisperx`。界面会自动选择对应环境。
+### WhisperX（CPU）
 
-## 适合场景与局限
-
-适合：
-
-- 日语歌曲、MV、Live：提供逐行对应的中日歌词，生成中文时间轴。
-- 访谈、解说、Vlog、直播切片：自动识别并生成原语言字幕。
-- 画面带有日文歌词的 MV：WhisperX 路线可启用 OCR 辅助。
-
-局限：
-
-- MV 歌词打轴面向日语MV，需要完整的日文原词和行数对应的中文；漏词会严重影响精度。
-- 和声、多人重叠、混响、重伴奏会影响识别和对齐。尤其是MMS+TIFA路线。
-- OCR 需要清晰可读的画面歌词，动态文字、重复短句和提前出现的歌词会影响匹配。
-- MMS+TIFA 路线暂不支持 OCR辅助 和 VAD。
-
-MV 可选 Demucs 人声分离；视频自动字幕使用原始音频，默认启用 VAD。
-
-## 打轴方式与模型
-
-
-| 选项 | 适合内容 | 取舍 |
-|---|---|---|
-| `歌词声学对齐`（推荐） | 已有逐行对应中日歌词的 MV | MMS+TIFA 路线：轻量准确；FP32 |
-| `Large v3` | 日语歌曲、现场、背景声复杂或音质一般的视频 | Whisper 识别 + WhisperX 对齐，准确度优先 |
-| `Large v3 Turbo` | 访谈、解说、Vlog 和一般视频 | 接近 Large v3，处理速度更快 |
-| `Medium` | 较清晰的语音、硬件资源有限的电脑 | 速度与精度折中 |
-| `Small` | 清晰单人语音、快速草稿、CPU 环境 | 最轻量 |
-
-模型能力和相对速度可参考 [OpenAI Whisper 模型表](https://github.com/openai/whisper#available-models-and-languages)，自动下载行为见 [faster-whisper 使用说明](https://github.com/SYSTRAN/faster-whisper#model-conversion)。
-
-## 对轴方式
-
-### 视频自动字幕（WhisperX）
-
-在顶部“处理模式”选择“视频自动字幕”，拖入视频，选择 Whisper 模型和识别语言后开始。默认使用原始音频并启用 VAD。支持自动检测语言，或手动选择 Whisper 支持的语言；对齐模型按语言自动下载并缓存。
-
-```text
-视频 → 提取音频 → faster-whisper 识别
-     → 释放识别模型 → WhisperX 声学对齐 → 分句 → SRT／烧录视频
-```
-
-使用 WhisperX 3.8.6 的 41 个默认对齐语言配置。
-
-运行依赖放在独立环境 `.venv-whisperx`。以下为 CPU 安装方式：
+用于视频自动字幕，也用于 MV 歌词打轴中的 WhisperX 路线。
 
 ```powershell
 py -3.12 -m venv .venv-whisperx
@@ -79,97 +37,37 @@ py -3.12 -m venv .venv-whisperx
 .\.venv-whisperx\Scripts\python.exe -X utf8 -m pip install -r requirements-speech.txt
 ```
 
-GUI 会优先选用这个环境。生成 `.speech.json` 缓存和 `.alignment.json` 对轴报告；“重新识别”会忽略当前视频的字幕缓存。
+GUI 会优先使用对应环境，缺少组件时显示安装命令。GPU 运行需要匹配的 PyTorch／CTranslate2 CUDA 运行库。
 
-命令行：
+## 使用方式
 
-```powershell
-.\.venv-whisperx\Scripts\python.exe -X utf8 subtitle_sync.py --task speech --video clip.mp4 --language auto --no-burn
-.\.venv-whisperx\Scripts\python.exe -X utf8 subtitle_sync.py --task speech --batch --video-dir ./videos --language en --no-burn
-```
+### MV 歌词打轴
 
-### 歌词声学对齐（MMS+TIFA，推荐）
+1. 选择「MV 歌词打轴」，拖入视频和双语歌词。
+2. 选择打轴方式和识别音源。音源可用原始混音，也可用 Demucs 分离人声。
+3. 只需要字幕时勾选「仅生成 SRT」；输出硬字幕视频时可选字体和字号。
 
-在“MV 歌词打轴”中选择“歌词声学对齐（推荐）”。这条路线使用歌词强制对齐（Forced Alignment）：日文原词直接参与音频对齐，再按行号把时间映射到中文。
+| 打轴方式 | 怎么对齐 | 可选辅助 |
+|---|---|---|
+| **歌词声学对齐（推荐）** | 日文原词直接参与 MMS＋TIFA 强制对齐，时间按行号映射到中文 | Demucs 人声分离 |
+| **WhisperX** | Whisper 识别给出大致位置，WhisperX 再按日文原词精对齐 | Demucs 人声分离、VAD、画面歌词辅助（OCR） |
 
-在目前测试的日语 MV 打轴场景中，相比原 Whisper Large v3 ASR 路线，该方案对轴更精确，速度更快，模型也更轻量。
+有完整原词的日语 MV，推荐 MMS＋TIFA。在已测试的 MV 中，这条路线比原 Whisper Large v3 识别路线更快、对轴更准，同时模型也更轻量。
 
-该路线依据演唱时间打轴，需要跟随 MV 画面歌词时，可手动调整字幕时间。
+MMS＋TIFA 按演唱时间打轴；如果要跟MV的歌词动画对齐，需要另外手动调整。漏词、重叠和声、混响和重伴奏会一定程度上影响精度，目前在尽力优化中。具体参见 [release note](https://github.com/shitist/subtitle-sync/releases/tag/v0.3.4)。
 
-支持“中文整块＋双空行＋日文整块”和逐行 `日文|中文` 格式，两种语言的非空行数必须一致。中文用于字幕输出；修改中文翻译可复用声学对齐缓存。
+画面歌词辅助（OCR）仅推荐在 MV 原字幕非常清晰时使用。
 
-```text
-视频 → 提取音频 → 分离人声（可选）
-     → 日文读音转换 → MMS 帧概率 + 整曲顺序路径搜索
-     → 分段交给 TIFA（多句最多 24 秒，单句最多 40 秒）→ 音素边界
-     → 按原词行号映射中文 → SRT + 对轴报告
-```
+#### 歌词格式
 
-首次使用下载固定版本的 MMS、TIFA 和日语读音词典。运行依赖安装到 `.venv-align`：
-
-```powershell
-py -3.12 -m venv .venv-align
-.\.venv-align\Scripts\python.exe -X utf8 -m pip install -r requirements-align.txt
-```
-
-除 SRT 和可选的视频外，还会生成一个 `.alignment.json` 对轴报告。
-
-命令行入口：
-
-```powershell
-.\.venv-align\Scripts\python.exe subtitle_sync.py --video song.mp4 --lyrics song.txt --model lyrics-mms-tifa --no-burn
-```
-
-MMS 与 TIFA 权重使用 CC BY-NC-SA 4.0，见 [第三方许可](THIRD_PARTY_NOTICES.md)。
-
-### MV WhisperX 对齐
-
-在“MV 歌词打轴”模式中选择任一 Whisper 模型，即使用 WhisperX 路线。需要逐行对应的日文原词和中文字幕，支持现有整块分隔格式，也支持逐行格式：
-
-```text
-世界の終わりで|在世界终结之处
-生まれた光|诞生的光芒
-君を探して|寻找着你
-```
-
-处理流程：
-
-```text
-视频 → FFmpeg 提取音频 → Demucs 人声分离（可选）
-     → Whisper 逐词识别
-     → 日文歌词与识别文本建立定位锚点
-     → WhisperX 用日文原歌词进行字符级声学对齐
-     → 按原词行号映射中文字幕
-     → 可选 OCR 扫描画面歌词，校正局部漂移和明显错位边界
-     → SRT + 对轴报告 → 可选 FFmpeg 硬字幕烧入
-```
-
-定位时没有匹配到的歌词，会连同相邻已定位歌词一起交给 WhisperX 对齐。未完整对齐但有识别锚点的行保留锚点时间，记为 `asr_anchor`；没有定位结果的行写入报告并停止输出新 SRT。对齐缓存保存在 `.alignment.json` 的 `whisperx` 字段中，修改中文翻译可复用，修改日文原词后重新对齐。
-
-运行环境使用上文的 `.venv-whisperx` 与 `requirements-speech.txt`；MMS＋TIFA 仍使用独立的 `.venv-align`。
-
-## 运行环境
-
-- Python 3.12
-- FFmpeg
-- 使用画面歌词辅助时需要 RapidOCR 与 ONNX Runtime
-
-GPU 运行需要匹配的 PyTorch/CTranslate2 CUDA 运行库。
-
-## 歌词格式
-
-### 逐行日中双语
-
-使用 `|` 或 Tab 分隔：
+**逐行排列**：每行写「日文＋分隔符＋中文」，分隔符用 `|` 或 Tab。
 
 ```text
 世界の終わりで|在世界终结之处
 生まれた光|诞生的光芒
 ```
 
-### 中文段＋日文段
-
-中文整块与日文整块之间保留至少**两个完整空行**：
+**分块排列**：中文在前，日文在后，两块之间留**至少两个完整空行**。两块的非空行数必须一致。
 
 ```text
 在世界终结之处
@@ -180,32 +78,87 @@ GPU 运行需要匹配的 PyTorch/CTranslate2 CUDA 运行库。
 生まれた光
 ```
 
-**连续两个及以上空行是块分隔符**；中文块在前、日文块在后，逐行对应，非空行数相同。MV 两条路线都需要双语歌词；视频自动字幕无需歌词。
+### 视频自动字幕
 
-## 界面与命令行
+选择「视频自动字幕」，拖入视频，选择 Whisper 模型和识别语言后开始。默认用原始音频并启用 VAD。
 
-### 界面功能
+### Whisper 模型怎么选
 
-界面支持：
+| 模型 | 适用场景 |
+|---|---|
+| `Large v3` | 日语歌曲、现场、背景声复杂或音质一般的视频，准确度优先 |
+| `Large v3 Turbo` | 访谈、解说、Vlog 和一般视频，处理更快 |
+| `Medium` | 较清晰的语音，兼顾速度和精度 |
+| `Small` | 清晰单人语音、快速草稿或 CPU 环境 |
 
-- 单文件和批量处理
-- 视频和歌词拖拽功能
-- 语音模型与歌词声学对齐预设及适用场景说明
-- Demucs 人声或原始混合音频
-- 仅生成 SRT
-- 硬字幕字体与字号选择：Noto Sans 中文、Noto Sans 日文、微软雅黑
-- 重新对齐或重新识别
-- MV WhisperX 路线可选 OCR 画面歌词辅助
-- Whisper 路线可启用或禁用 VAD
-- 固定显示当前阶段、进度条和已运行时间
+参考：[Whisper 模型表](https://github.com/openai/whisper#available-models-and-languages) · [faster-whisper 模型下载说明](https://github.com/SYSTRAN/faster-whisper#model-conversion)
 
-GUI 按所选路线检查 Python 环境和依赖，优先使用项目中的 `.venv-align` 或 `.venv-whisperx`。缺少组件时会显示安装命令。
+### 批量处理与硬字幕
 
-可使用环境变量 `SUBTITLE_SYNC_PYTHON` 指定专用解释器。
+- **批量处理**：在「批量处理」选目录。MV 的视频和歌词按文件名匹配，例如 `song_a.mp4` 对应 `song_a.txt`。
+- **硬字幕**：字体可选 Noto Sans 中文、Noto Sans 日文或微软雅黑，可调整字号大小。
 
-### 自动运行诊断
+## 输出与复用
 
-GUI 会把每次运行的完整输出、实际选中的 Python、候选环境检查结果、命令、退出码和时间自动保存到：
+以 `song_subtitled` 为例：
+
+| 文件 | 内容 |
+|---|---|
+| `song_subtitled.srt` | 字幕文件 |
+| `song_subtitled.mp4` | 烧入硬字幕的视频 |
+| `song_subtitled.alignment.json` | 对轴报告；MV 模式也在这里保存对齐缓存 |
+| `song_subtitled.whisper.json` | MV WhisperX 的原始识别片段和逐词时间 |
+| `song_subtitled.speech.json` | 视频自动字幕的识别与对齐缓存 |
+| `song_subtitled.ocr.json` | 启用画面歌词辅助后保存的扫描缓存 |
+
+只改中文翻译时可以复用已有的对齐结果；改日文原词后重新对齐。需要从头运行时，使用「重新对齐」或「重新识别」。
+
+## 进阶用法
+
+<details>
+<summary>命令行示例与常用参数</summary>
+
+```powershell
+# MV 单文件：MMS＋TIFA
+.\.venv-align\Scripts\python.exe subtitle_sync.py --video song.mp4 --lyrics song.txt --model lyrics-mms-tifa --no-burn
+
+# MV 单文件：WhisperX
+.\.venv-whisperx\Scripts\python.exe subtitle_sync.py --video song.mp4 --lyrics song.txt --model large-v3 --no-burn
+
+# MV 批量
+.\.venv-align\Scripts\python.exe subtitle_sync.py --batch --video-dir ./videos --lyrics-dir ./lyrics --model lyrics-mms-tifa --no-burn
+
+# 视频自动字幕：单文件 / 批量
+.\.venv-whisperx\Scripts\python.exe -X utf8 subtitle_sync.py --task speech --video clip.mp4 --language auto --no-burn
+.\.venv-whisperx\Scripts\python.exe -X utf8 subtitle_sync.py --task speech --batch --video-dir ./videos --language en --no-burn
+```
+
+| 参数 | 用途 |
+|---|---|
+| `--no-burn` | 只生成 SRT 和报告 |
+| `--audio-source original` | MV 使用原始混音；默认 `vocals` 分离人声 |
+| `--refresh-transcript` | 忽略已有缓存，重新对齐或识别 |
+| `--no-vad` | 关闭 Whisper 的静音过滤 |
+| `--ocr-assist` | MV WhisperX 启用画面歌词辅助 |
+| `--min-match-score 60` | 设置 MV WhisperX 文本定位的最低相似度 |
+
+</details>
+
+<details>
+<summary>对齐流程与报告字段</summary>
+
+- **歌词声学对齐**：日文读音转换 → MMS 整曲定位 → TIFA 局部精对齐（多句最多 24 秒、单句最多 40 秒）→ 映射到中文。首次运行会下载固定版本的 MMS、TIFA 和日语读音词典。
+- **MV WhisperX**：Whisper 逐词识别 → 按识别文本定位日文歌词 → WhisperX 字符级精对齐 → 映射到中文。识别时没有找到锚点的行会与相邻行一起对齐。
+- **视频自动字幕**：faster-whisper 识别 → 释放识别模型 → 按语言加载 WhisperX 对齐模型 → 分句。使用 WhisperX 3.8.6 的 41 个默认对齐语言配置。
+
+MMS＋TIFA 报告用 `refined` 和 `coarse_only` 标记精对齐和粗对齐的结果，单独修正的句首另有记录。MV WhisperX 报告中，`whisperx` 表示字符级对齐，`asr_anchor` 表示沿用识别锚点时间；仍缺少时间的行记为 `unresolved`，并停止输出新 SRT。视频自动字幕用 `aligned_segments` 和 `asr_segments` 分别统计两种时间来源。
+
+</details>
+
+<details>
+<summary>运行日志与 Python 环境选择</summary>
+
+界面显示当前阶段、进度和运行时间。`logs/` 中保存每次运行的完整输出、所选 Python、执行命令和退出码：
 
 ```text
 logs/latest.log
@@ -214,108 +167,59 @@ logs/run-YYYYMMDD-HHMMSS.log
 logs/run-YYYYMMDD-HHMMSS.json
 ```
 
-EXE 的日志位于程序同目录的 `logs/`；源码运行时位于项目的 `logs/`。
+EXE 运行时，日志在程序同目录；源码运行时，日志在项目目录。可以用环境变量 `SUBTITLE_SYNC_PYTHON` 指定解释器。
 
-### MV 单文件
+</details>
 
-MMS+TIFA，仅生成 SRT：
+## 开发
 
-```powershell
-.\.venv-align\Scripts\python.exe subtitle_sync.py --video song.mp4 --lyrics song.txt --model lyrics-mms-tifa --no-burn
-```
+### 从源码运行
 
-WhisperX，使用 Large v3：
+安装所选路线的运行环境后，在项目目录执行：
 
 ```powershell
-.\.venv-whisperx\Scripts\python.exe subtitle_sync.py --video song.mp4 --lyrics song.txt --model large-v3 --no-burn
+py -3.12 -m venv .venv-gui
+.\.venv-gui\Scripts\python.exe -m pip install -r requirements-gui.txt
+.\.venv-gui\Scripts\python.exe subtitle_sync_gui.py
 ```
 
-常用参数：
-
-- `--no-burn`：只生成字幕和报告；去掉后烧录视频。
-- `--audio-source original`：使用原始混合音频；默认 `vocals` 分离人声。
-- `--refresh-transcript`：重新对齐或重新识别。
-- `--no-vad`：Whisper 识别保留所有音频区间。
-- `--ocr-assist`：MV WhisperX 路线启用 OCR，默认每 0.5 秒扫描一帧。
-- `--min-match-score 60`：MV WhisperX 路线的文本定位锚点最低相似度。
-
-OCR 使用 RapidOCR，模型随 Python 包安装，扫描结果保存在 `.ocr.json`。
-
-### 批量处理
-
-视频和歌词文件需要同名、扩展名不同：
-
-```text
-videos/song_a.mp4
-lyrics/song_a.txt
-```
-
-```powershell
-.\.venv-align\Scripts\python.exe subtitle_sync.py --batch --video-dir ./videos --lyrics-dir ./lyrics --model lyrics-mms-tifa --no-burn
-```
-
-## 输出文件
-
-假设输出视频为 `song_subtitled.mp4`：
-
-| 文件 | 用途 |
-|---|---|
-| `song_subtitled.mp4` | 烧入硬字幕的视频；使用 `--no-burn` 时不生成 |
-| `song_subtitled.srt` | 字幕文件 |
-| `song_subtitled.alignment.json` | 对轴报告；MMS+TIFA 和 MV WhisperX 也在此保存对齐缓存 |
-| `song_subtitled.whisper.json` | MV WhisperX 路线的原始识别片段与逐词时间缓存 |
-| `song_subtitled.speech.json` | 视频自动字幕的识别与对齐缓存 |
-| `song_subtitled.ocr.json` | 开启画面歌词辅助时生成的 OCR 扫描缓存 |
-
-报告中的时间来源：
-
-- MMS+TIFA：`refined` 使用局部精对齐结果，`coarse_only` 使用 MMS 整曲对齐结果。
-- MV WhisperX：`whisperx` 为字符级声学对齐，`asr_anchor` 为识别文本锚点时间，`unresolved` 为未定位行。
-- 视频自动字幕：`aligned_segments` 和 `asr_segments` 分别统计声学对齐片段与保留识别时间的片段。
-
-## 项目结构
+<details>
+<summary>项目结构</summary>
 
 ```text
 Subtitle-tool/
-├─ subtitle_sync.py          核心处理与命令行入口
-├─ subtitle_sync_gui.py      PySide6 图形界面
-├─ asr_models.py             语音模型与权重版本
-├─ subtitle_style.py         字幕字体预设与压制样式
-├─ assets/fonts/             内置 Noto Sans CJK 字体与许可
-├─ lyric_alignment/          歌词声学对齐核心、模型资源与输出流程
-├─ requirements.txt          基础识别、OCR 和视频处理依赖
-├─ requirements-gui.txt      源码运行与打包 GUI 的依赖
-├─ requirements-align.txt    MMS+TIFA 运行依赖
-├─ requirements-speech.txt   WhisperX 两种模式的运行依赖
-├─ speech_catalog.py         识别语言与对齐模型目录
-├─ speech_subtitles.py       视频自动识别与 WhisperX 对齐
-├─ mv_whisperx.py            MV 原歌词的 WhisperX 逐行对齐
-├─ build.spec                PyInstaller 打包配置
-├─ tests/                    对轴、缓存和 GUI 测试
-├─ tools/benchmark_asr.py     独立转录文字与时间误差评测
-├─ tools/benchmark_lyrics.py  歌词声学对齐多曲回归与逐句误差评测
-├─ dist/                     打包输出（不提交到 Git）
-│  └─ SubtitleSync.exe        可单独发布的 Windows 图形界面程序
-├─ LICENSE                   MIT License
-├─ THIRD_PARTY_NOTICES.md     第三方模型与许可
-└─ README.md                 使用说明
+├─ subtitle_sync.py        命令行入口与核心处理
+├─ subtitle_sync_gui.py    PySide6 图形界面
+├─ subtitle_style.py       字体预设与硬字幕样式
+├─ asr_models.py            Whisper 模型目录
+├─ speech_catalog.py       语言与对齐模型目录
+├─ speech_subtitles.py     视频自动字幕
+├─ mv_whisperx.py          MV 的 WhisperX 路线
+├─ lyric_alignment/        MMS＋TIFA 对齐、模型资源与输出
+├─ assets/fonts/           Noto Sans CJK 字体与许可
+├─ requirements*.txt      GUI 和各条路线的依赖
+├─ build.spec              PyInstaller 打包配置
+├─ tests/                  对齐、缓存和界面测试
+├─ tools/                  转录和歌词打轴评测
+├─ dist/                   EXE 输出目录，不提交到 Git
+├─ LICENSE                 项目许可证
+└─ THIRD_PARTY_NOTICES.md  第三方许可
 ```
-## 打包说明
+
+</details>
+
+<details>
+<summary>打包和测试</summary>
 
 ```powershell
 .\.venv-gui\Scripts\python.exe -m PyInstaller build.spec
-```
-
-输出为 `dist/SubtitleSync.exe`。EXE 内置 PySide6、处理脚本、字体和许可文件；音频处理在独立 Python 环境中运行。外置更新核心脚本时，需要同时更新对应模块：`lyric_alignment/` 或 `speech_catalog.py`、`speech_subtitles.py`、`mv_whisperx.py`，以及共用的 `asr_models.py`、`subtitle_style.py`。
-
-## 测试
-
-```powershell
 python -m unittest discover -s tests -v
 ```
 
-测试覆盖双语行映射、声学对齐、WhisperX 字符时间映射、字幕分句、缓存、对轴报告、Python 环境选择和 GUI 控件。
+打包输出为 `dist/SubtitleSync.exe`。EXE 内置 PySide6、处理脚本、字体和许可文件，音频处理使用独立 Python 环境。外置核心脚本时请同步其处理模块和共用模块。
+
+</details>
 
 ## 许可证
 
-项目代码采用 [MIT License](LICENSE)。第三方代码、模型、词典与字体的许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+项目代码采用 [MIT License](LICENSE)。MMS 和 TIFA 权重采用 CC BY-NC-SA 4.0；第三方代码、模型、词典和字体的许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
