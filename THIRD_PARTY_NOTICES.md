@@ -49,5 +49,6 @@ MMS 与 TIFA 权重要求署名、非商业性使用和相同方式共享。许�
 | 资源 | 来源 | 许可 |
 |---|---|---|
 | 日语词典 | [UniDic](https://clrd.ninjal.ac.jp/unidic/) | 以下载词典附带的版权及许可文件为准 |
+| 日语单字读音词典 | [KANJIDIC2 — Electronic Dictionary Research and Development Group](https://www.edrdg.org/wiki/KANJIDIC_Project.html) | [CC BY-SA 4.0](https://www.edrdg.org/edrdg/licence.html)；程序只读取日语读音 |
 | 英语读音模型与发音词典 | TIFA-1.0 下载包中的 LstmG2p-Eng、CMU 字典 | 以原始下载包及 [上游 G2P 资源说明](https://github.com/openvpi/TIFA/blob/main/docs/G2P.md) 为准 |
 | Noto Sans CJK 字体 | [Noto CJK Sans 2.004](https://github.com/notofonts/noto-cjk/releases/tag/Sans2.004) | SIL Open Font License 1.1；本地全文见 [assets/fonts/OFL.txt](assets/fonts/OFL.txt) |

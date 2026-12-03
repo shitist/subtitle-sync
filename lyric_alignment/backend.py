@@ -61,13 +61,21 @@ def _load_tifa(source: Path, model_dir: Path):
 
 
 def _pipeline(config, model_dir):
-    from g2pflow import G2PPipelineConfig, build_pipeline_from_config
+    from g2pflow import G2PPipelineConfig, build_converter_from_config, build_preprocessor_from_config
+    from .kanjidic2 import KanjiFallbackPipeline
     # Only build the languages needed for Japanese lyrics mixed with English.
     raw = config.g2p.model_dump()
     raw["converters"] = [item for item in raw["converters"] if
         item["id"] in {"japanese-mecab", "lstm"}
         or item["id"] == "dictionary" and "ja" in (item.get("language") or "")]
-    return build_pipeline_from_config(G2PPipelineConfig.model_validate(raw), root_path=model_dir)
+    for item in raw["converters"]:
+        if item["id"] == "japanese-mecab":
+            item["id"] = "subtitlesync-japanese-mecab"
+    options = G2PPipelineConfig.model_validate(raw)
+    return KanjiFallbackPipeline(
+        preprocessors=[build_preprocessor_from_config(item, root_path=model_dir) for item in options.preprocessors],
+        converters=[build_converter_from_config(item, root_path=model_dir) for item in options.converters],
+    )
 
 
 def roman_units(word) -> list[str]:
@@ -78,7 +86,7 @@ def roman_units(word) -> list[str]:
     # checkpoint. Japanese pronunciation groups come from the MeCab reading.
     if re.fullmatch(r"[A-Za-z0-9'’\- ]+", word.text):
         return normalize_roman(word.text).split()
-    groups = word.readings[0].paths[0]
+    groups = word.readings[getattr(word, "chosen", 0)].paths[0]
     scripts = [group.script.casefold() for group in groups]
     result = []
     closure = ""
@@ -100,7 +108,7 @@ def _roman_word(word) -> str:
         return normalize_roman(word.romans[word.chosen])
     if re.fullmatch(r"[A-Za-z0-9'’\- ]+", word.text):
         return normalize_roman(word.text)
-    groups = word.readings[0].paths[0]
+    groups = word.readings[getattr(word, "chosen", 0)].paths[0]
     scripts = [group.script.casefold() for group in groups]
     result = []
     for index, script in enumerate(scripts):
@@ -333,11 +341,19 @@ def _reading_likelihood(values, roman_lines, vocab):
 
 def select_number_readings(values, times, vocab, words_by_line, coarse, progress):
     from .numbers import NumberWord
+    return _select_acoustic_readings(values, times, vocab, words_by_line, coarse, progress,
+                                    NumberWord, "数字读音")
+
+
+def _select_acoustic_readings(values, times, vocab, words_by_line, coarse, progress, word_type, phase):
+    from .numbers import NumberWord
+    def choose(word):
+        return isinstance(word, word_type) and (word_type is NumberWord or len(word.readings) > 1)
+
     duration = float(times[-1] + (times[1] - times[0] if len(times) > 1 else .02))
-    numbered = [(line_id, words) for line_id, words in enumerate(words_by_line)
-                if any(isinstance(word, NumberWord) for word in words)]
+    candidates = [(line_id, words) for line_id, words in enumerate(words_by_line) if any(map(choose, words))]
     records = []
-    for position, (line_id, words) in enumerate(numbered):
+    for position, (line_id, words) in enumerate(candidates):
         previous = next((line for line in reversed(coarse[:line_id]) if line.start is not None), None)
         following = next((line for line in coarse[line_id + 1:] if line.end is not None), None)
         first, last = previous.line_id if previous else line_id, following.line_id if following else line_id
@@ -345,20 +361,20 @@ def select_number_readings(values, times, vocab, words_by_line, coarse, progress
         high = following.end if following else duration
         low, high = max(0.0, low), min(duration, high)
         if high <= low:
-            raise ValueError(f"第 {line_id + 1} 行：数字音频区间为空")
+            raise ValueError(f"第 {line_id + 1} 行：{phase}对应的音频区间为空")
         excerpt = values[np.searchsorted(times, low):np.searchsorted(times, high, side="right")]
         context = words_by_line[first:last + 1]
-        numeric_indices = [index for index, word in enumerate(words) if isinstance(word, NumberWord)]
+        indices = [index for index, word in enumerate(words) if choose(word)]
         def score():
             romans = [normalize_roman(" ".join(_roman_word(word) for word in row)) for row in context]
             return _reading_likelihood(excerpt, romans, vocab)
-        # Beam search preserves joint numeric choices within a line. Each
+        # Beam search preserves joint pronunciation choices within a line. Each
         # candidate is scored on the same audio frames, including blank frames.
         beam = [(0.0, ())]
-        for offset, index in enumerate(numeric_indices):
+        for offset, index in enumerate(indices):
             expanded = []
             for _, prefix in beam:
-                for previous_index, choice in zip(numeric_indices, prefix):
+                for previous_index, choice in zip(indices, prefix):
                     words[previous_index].chosen = choice
                 for choice in range(len(words[index].readings)):
                     words[index].chosen = choice
@@ -366,24 +382,27 @@ def select_number_readings(values, times, vocab, words_by_line, coarse, progress
             beam = sorted(expanded, key=lambda item: (-item[0], item[1]))[:8]
         best_score, choices = beam[0]
         if not np.isfinite(best_score):
-            raise ValueError(f"第 {line_id + 1} 行：数字音频区间没有匹配读音")
-        for index, choice in zip(numeric_indices, choices):
+            raise ValueError(f"第 {line_id + 1} 行：{phase}没有匹配读音")
+        for index, choice in zip(indices, choices):
             words[index].chosen = choice
-        for index, choice in zip(numeric_indices, choices):
+        for index, choice in zip(indices, choices):
             word = words[index]
-            scores = []
+            scores, romans = [], []
             for candidate in range(len(word.readings)):
                 word.chosen = candidate
+                romans.append(word.romans[candidate] if isinstance(word, NumberWord) else _roman_word(word))
                 value = score()
                 scores.append(value if np.isfinite(value) else None)
             word.chosen = choice
+            labels = word.labels if isinstance(word, NumberWord) else romans
             records.append({"line_id": line_id, "word_index": index, "text": word.text,
-                            "reading": word.labels[choice], "roman": word.romans[choice],
+                            "reading": labels[choice], "roman": romans[choice],
                             "window": [low, high], "method": "mms_frame_likelihood",
                             "candidates": [{"reading": label, "roman": roman, "score": value}
-                                           for label, roman, value in zip(word.labels, word.romans, scores)]})
-            word.select(choice)
-        progress("数字读音", position + 1, len(numbered))
+                                           for label, roman, value in zip(labels, romans, scores)]})
+        for index, choice in zip(indices, choices):
+            words[index].select(choice)
+        progress(phase, position + 1, len(candidates))
     return records
 
 
@@ -402,9 +421,16 @@ def align_audio(audio_path: Path, source_lines: list[str], progress=None, *, coa
     pipeline = _pipeline(config, model_dir)
     pronunciation_issues = []
     words_by_line, roman_lines = prepare_pronunciations(pipeline, source_lines, issues=pronunciation_issues)
+    from .kanjidic2 import KanjiWord
     from .numbers import NumberWord
     has_numbers = any(isinstance(word, NumberWord) for words in words_by_line for word in words)
-    if has_numbers:
+    kanji_words = [(line_id, index, word) for line_id, words in enumerate(words_by_line)
+                   for index, word in enumerate(words) if isinstance(word, KanjiWord)]
+    has_ambiguous_kanji = any(len(word.readings) > 1 for _, _, word in kanji_words)
+    kanji_readings = [{"line_id": line_id, "word_index": index, "text": word.text,
+                       "roman": _roman_word(word), "method": "kanjidic2"}
+                      for line_id, index, word in kanji_words if len(word.readings) == 1]
+    if has_numbers or has_ambiguous_kanji:
         coarse_cache = None
     audio16 = read_audio(audio_path, 16000)
     duration = len(audio16) / 16000
@@ -440,6 +466,11 @@ def align_audio(audio_path: Path, source_lines: list[str], progress=None, *, coa
         coarse = coarse_lines(path, owners, values, targets, times, frame_step, len(source_lines))
         if has_numbers:
             number_readings = select_number_readings(values, times, vocab, words_by_line, coarse, progress)
+        if has_ambiguous_kanji:
+            chosen = _select_acoustic_readings(values, times, vocab, words_by_line, coarse, progress,
+                                               KanjiWord, "汉字读音")
+            kanji_readings.extend({**record, "source": "kanjidic2"} for record in chosen)
+        if has_numbers or has_ambiguous_kanji:
             roman_lines = [normalize_roman(" ".join(_roman_word(word) for word in words)) for words in words_by_line]
             targets, owners = make_targets(roman_lines, vocab, allow_empty=True)
             path = decode_frames(values, targets, vocab["[PAD]"])
@@ -463,6 +494,7 @@ def align_audio(audio_path: Path, source_lines: list[str], progress=None, *, coa
         "romanized_lines": roman_lines, "coarse": [item.record() for item in coarse],
         "pronunciation_issues": pronunciation_issues,
         "number_readings": number_readings,
+        "kanji_readings": sorted(kanji_readings, key=lambda item: (item["line_id"], item["word_index"])),
     }
     if checkpoint:
         checkpoint(base_result)
