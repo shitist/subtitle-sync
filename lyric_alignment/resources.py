@@ -15,6 +15,9 @@ TIFA_SOURCE_SHA256 = "0c8bc5e2e9ec6968f2803912bcfae78e39e5739b8869d25c729703aa74
 TIFA_MODEL_SHA256 = "36595b2746f0d1183346fd448c7b99df9d7c51fd403bc45025438c3ebf439396"
 MMS_REPO = "NextFire/mms-300m-ForcedAligner-karaoke-ja-Latn"
 MMS_REVISION = "2ab2b5f46539ee284703c281f286b01d2410ee12"
+UNIDIC_VERSION = "unidic-cwj-202512"
+UNIDIC_SHA256 = "d94216b589d15d05c408ed59abc5259086703ebbac14e225b5314e4cd106c4db"
+_UNIDIC_FILES = ("sys.dic", "matrix.bin", "char.bin", "unk.dic", "dicrc")
 
 
 def cache_root() -> Path:
@@ -79,8 +82,10 @@ def _install_archive(archive: Path, destination: Path, inner: str, required: tup
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent, prefix="unpack-") as temp:
         temporary = Path(temp)
-        safe_extract(archive, temporary)
-        unpacked = temporary / inner
+        contents = temporary / "contents"
+        contents.mkdir()
+        safe_extract(archive, contents)
+        unpacked = contents / inner
         if not all((unpacked / name).is_file() for name in required):
             raise RuntimeError(f"对齐资源不完整: {archive.name}")
         record = {"archive": archive_digest, "files": {name: sha256(unpacked / name) for name in required}}
@@ -90,6 +95,37 @@ def _install_archive(archive: Path, destination: Path, inner: str, required: tup
             old = temporary / "previous-package"
             destination.rename(old)
         unpacked.rename(destination)
+    return destination
+
+
+def _unidic_ready(directory: Path) -> bool:
+    try:
+        return ((directory / "version").read_text(encoding="utf-8").strip() == UNIDIC_VERSION
+                and all((directory / name).is_file() for name in (*_UNIDIC_FILES, "mecabrc")))
+    except OSError:
+        return False
+
+
+def prepare_unidic() -> Path:
+    import unidic
+    from filelock import FileLock
+
+    installed = Path(unidic.DICDIR)
+    if _unidic_ready(installed):
+        return installed
+    root = cache_root()
+    destination = root / "dictionaries" / UNIDIC_VERSION
+    if _unidic_ready(destination):
+        return destination
+    root.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(root / "prepare-unidic.lock"), timeout=300):
+        if not _unidic_ready(destination):
+            filename = f"{UNIDIC_VERSION}.zip"
+            archive = root / "downloads" / filename
+            download(f"https://clrd.ninjal.ac.jp/unidic_archive/2512/{filename}", archive, UNIDIC_SHA256)
+            _install_archive(archive, destination, "", _UNIDIC_FILES)
+            (destination / "mecabrc").write_text("# UniDic\n", encoding="utf-8")
+            (destination / "version").write_text(UNIDIC_VERSION + "\n", encoding="utf-8")
     return destination
 
 

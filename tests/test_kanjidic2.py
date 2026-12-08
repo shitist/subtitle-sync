@@ -1,9 +1,11 @@
 import gzip
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import numpy as np
 from g2pflow import G2PGroup, G2PReading
+from g2pflow.converters._kana import KanaReading, KanaSegment
 from g2pflow.converters.japanese import JapaneseMecabConverter
 
 from lyric_alignment.backend import _roman_word, _select_acoustic_readings
@@ -31,6 +33,26 @@ class KanjidicTests(unittest.TestCase):
             load.assert_not_called()
             self.assertEqual([item.kana for item in converter._word_readings("滅")], ["メツ"])
             load.assert_called_once()
+        self.assertEqual(converter.fallback_words, {"滅"})
+
+    def test_kana_context_reading_stays_first(self):
+        converter = KanjiFallbackConverter.__new__(KanjiFallbackConverter)
+        literal, contextual = KanaReading("ハ", "ハ"), KanaReading("ハ", "ワ")
+        with patch.object(JapaneseMecabConverter, "_readings", return_value=[[literal, contextual]]):
+            readings = converter._readings("俺は", [KanaSegment(1, 2, "は", "ワ", "ハ")])
+        self.assertEqual(readings, [[contextual, literal]])
+
+    def test_omitted_verb_is_not_a_standalone_reading(self):
+        converter = KanjiFallbackConverter.__new__(KanjiFallbackConverter)
+        converter.fallback_words = set()
+        converter._nbest = 32
+        node = SimpleNamespace(surface="滅", feature=SimpleNamespace(
+            pos1="動詞", cForm="連体形-省略", pron="ホロボ"))
+        tagger = SimpleNamespace(nbestToNodeList=lambda _text, _count: [[node]])
+        with (patch.object(converter, "_get_tagger", return_value=tagger),
+              patch.object(JapaneseMecabConverter, "_word_readings", return_value=[KanaReading("ホロボ")]),
+              patch("lyric_alignment.kanjidic2._load_readings", return_value={"滅": ("メツ",)})):
+            self.assertEqual([item.kana for item in converter._word_readings("滅")], ["メツ"])
         self.assertEqual(converter.fallback_words, {"滅"})
 
     def test_multiple_readings_follow_the_audio_score(self):

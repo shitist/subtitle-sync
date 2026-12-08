@@ -13,7 +13,7 @@ from urllib.request import urlopen
 from xml.etree import ElementTree
 
 from g2pflow import G2PPipeline, G2PWord, converter
-from g2pflow.converters._kana import KanaReading
+from g2pflow.converters._kana import KanaReading, KanaSegment
 from g2pflow.converters.japanese import JapaneseMecabConverter
 
 from .resources import cache_root
@@ -95,12 +95,31 @@ class KanjiFallbackConverter(JapaneseMecabConverter):
 
     def _word_readings(self, text: str) -> list[KanaReading]:
         primary = super()._word_readings(text)
-        if primary or not is_single_kanji(text):
+        if not is_single_kanji(text) or (primary and not self._only_omitted_forms(text)):
             return primary
         readings = _load_readings(cache_root() / "dictionaries" / "kanjidic2.xml.gz").get(text, ())
         if readings:
             self.fallback_words.add(text)
-        return [KanaReading(kana) for kana in readings]
+            return [KanaReading(kana) for kana in readings]
+        return primary
+
+    def _only_omitted_forms(self, text: str) -> bool:
+        # A verb entry with omitted okurigana isn't a standalone kanji reading.
+        features = [nodes[0].feature for nodes in self._get_tagger().nbestToNodeList(text, self._nbest)
+                    if len(nodes) == 1 and nodes[0].surface == text
+                    and nodes[0].feature.pron not in (None, "", "*", "-")]
+        return bool(features) and all(feature.pos1 == "動詞" and feature.cForm.endswith("-省略")
+                                      for feature in features)
+
+    def _readings(self, text: str, segments: list[KanaSegment]) -> list[list[KanaReading]]:
+        readings = super()._readings(text, segments)
+        for index, (segment, candidates) in enumerate(zip(segments, readings)):
+            # Keep contextual kana pronunciations ahead of isolated-word alternatives.
+            if _KANA.fullmatch(segment.surface) and segment.pron and segment.pron != segment.kana:
+                contextual = KanaReading(segment.kana or segment.pron, segment.pron)
+                if contextual in candidates:
+                    readings[index] = [contextual, *(item for item in candidates if item != contextual)]
+        return readings
 
 
 class KanjiFallbackPipeline(G2PPipeline):

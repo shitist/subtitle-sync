@@ -9,7 +9,7 @@ from pathlib import Path
 import tempfile
 
 from . import PROFILE, COARSE_PROFILE, LEGACY_COARSE_PROFILE
-from .resources import MMS_REVISION, TIFA_COMMIT
+from .resources import MMS_REVISION, TIFA_COMMIT, UNIDIC_VERSION
 
 SCHEMA = 1
 
@@ -33,6 +33,7 @@ def cache_metadata(video: Path, source_lines: list[str], audio_source: str, fing
         "video": fingerprint(video), "audio_source": audio_source,
         "source_sha256": hashlib.sha256(json.dumps(source_lines, ensure_ascii=False).encode("utf-8")).hexdigest(),
         "mms_revision": MMS_REVISION, "tifa_code": TIFA_COMMIT,
+        "unidic": UNIDIC_VERSION,
         "precision": "float32", "timeline": "copyts-start-at-zero-aresample-v1",
     }
     if any(number_spans(unicodedata.normalize("NFKC", line)) for line in source_lines):

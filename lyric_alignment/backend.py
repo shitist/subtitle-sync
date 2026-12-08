@@ -16,7 +16,7 @@ from .core import (
     LineSpan, aggregate_phones, coarse_lines, decode_frames, make_targets,
     line_bounds, merge_refinement, merge_verified_onsets, normalize_roman, plan_windows, stretched_lines,
 )
-from .resources import MMS_REPO, MMS_REVISION, TIFA_COMMIT, prepare_mms, prepare_tifa
+from .resources import MMS_REPO, MMS_REVISION, TIFA_COMMIT, prepare_mms, prepare_tifa, prepare_unidic
 from .onset_levels import frame_levels, merge_level_onsets
 
 
@@ -71,6 +71,7 @@ def _pipeline(config, model_dir):
     for item in raw["converters"]:
         if item["id"] == "japanese-mecab":
             item["id"] = "subtitlesync-japanese-mecab"
+            item.setdefault("kwargs", {})["unidic_dir"] = str(prepare_unidic())
     options = G2PPipelineConfig.model_validate(raw)
     return KanjiFallbackPipeline(
         preprocessors=[build_preprocessor_from_config(item, root_path=model_dir) for item in options.preprocessors],

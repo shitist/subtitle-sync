@@ -4,7 +4,7 @@
 
 ## 下载与启动
 
-**[下载 Windows 版 SubtitleSync-v0.3.4.exe](https://github.com/shitist/subtitle-sync/releases/download/v0.3.4/SubtitleSync-v0.3.4.exe)** · [查看发布记录](https://github.com/shitist/subtitle-sync/releases)
+**[下载 Windows 版 SubtitleSync-v0.3.6.exe](https://github.com/shitist/subtitle-sync/releases/download/v0.3.6/SubtitleSync-v0.3.6.exe)** · [查看发布记录](https://github.com/shitist/subtitle-sync/releases)
 
 无需安装和解压，打开 EXE 即可使用。音频处理依赖单独安装到 Python 环境，首次使用会下载所选模型。
 
@@ -17,7 +17,7 @@
 
 需要 **Python 3.12** 和 **FFmpeg**。按上表选择对应的环境。
 
-- **使用 EXE**：从 [Release 的源码压缩包](https://github.com/shitist/subtitle-sync/releases/tag/v0.3.4) 取出所需的 `requirements-*.txt`，放到 EXE 同目录，在该目录运行下方命令。
+- **使用 EXE**：从 [Release 的源码压缩包](https://github.com/shitist/subtitle-sync/releases/tag/v0.3.6) 取出所需的 `requirements-*.txt`，放到 EXE 同目录，在该目录运行下方命令。
 - **使用源码**：在项目目录运行下方命令。
 
 ### 歌词声学对齐（MMS＋TIFA）
@@ -147,7 +147,7 @@ MMS＋TIFA 按演唱时间打轴；如果要跟MV的歌词动画对齐，需要�
 <details>
 <summary>对齐流程与报告字段</summary>
 
-- **歌词声学对齐**：日文读音转换 → MMS 整曲定位 → TIFA 局部精对齐（多句最多 24 秒、单句最多 40 秒）→ 映射到中文。首次运行会下载固定版本的 MMS、TIFA 和日语读音词典。
+- **歌词声学对齐**：日文读音转换 → MMS 整曲定位 → TIFA 局部精对齐（多句最多 24 秒、单句最多 40 秒）→ 映射到中文。首次运行按需下载 MMS、TIFA 权重和 UniDic 2025.12 书面语词典，缺失的单汉字读音由 KANJIDIC2 补充。
 - **MV WhisperX**：Whisper 逐词识别 → 按识别文本定位日文歌词 → WhisperX 字符级精对齐 → 映射到中文。识别时没有找到锚点的行会与相邻行一起对齐。
 - **视频自动字幕**：faster-whisper 识别 → 释放识别模型 → 按语言加载 WhisperX 对齐模型 → 分句。使用 WhisperX 3.8.6 的 41 个默认对齐语言配置。
 
