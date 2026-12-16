@@ -33,6 +33,10 @@ dist/
 *.speech.json
 *.asr.json
 *.ocr.json
+*.delivery.json
+*.review.json
+*.review.previous.json
+.subtitle-sync/
 
 # Reproducible packaged binary
 release/*.exe

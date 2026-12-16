@@ -121,7 +121,8 @@ def acoustic_gap_costs(path: np.ndarray, target: np.ndarray, group_gaps: np.ndar
 
 def decode_frames(log_probs: np.ndarray, target: np.ndarray, gap_id: int,
                   gap_allowed: np.ndarray | None = None,
-                  gap_costs: np.ndarray | None = None, *, start_by: int | None = None) -> np.ndarray:
+                  gap_costs: np.ndarray | None = None, *, start_by: int | None = None,
+                  background=None) -> np.ndarray:
     """Frame-supervised monotonic FA, not CTC collapse.
 
     Label states may follow identical labels directly. Optional gap states keep
@@ -143,7 +144,18 @@ def decode_frames(log_probs: np.ndarray, target: np.ndarray, gap_id: int,
     if costs.shape != allowed.shape or not np.isfinite(costs).all() or np.any(costs < 0):
         raise ValueError("无效的词内空档代价")
     deadline = len(values) - 1 if start_by is None else int(start_by)
-    return _compiled_frame_viterbi()(values, target, gap_id, allowed, costs, deadline)
+    if background is None:
+        return _compiled_frame_viterbi()(values, target, gap_id, allowed, costs, deadline)
+    gaps, emissions, opening = background
+    gaps = np.asarray(gaps, dtype=np.int32)
+    emissions = np.asarray(emissions, dtype=np.float32)
+    if (gaps.ndim != 1 or np.any(gaps < 0) or np.any(gaps > len(target))
+            or len(np.unique(gaps)) != len(gaps) or not allowed[gaps].all()
+            or emissions.shape != (len(values),) or not np.isfinite(emissions).all()
+            or not math.isfinite(opening) or opening < 0):
+        raise ValueError("无效的额外人声路径")
+    return _compiled_frame_viterbi()(values, target, gap_id, allowed, costs, deadline,
+                                     (gaps * 2, emissions, float(opening)))
 
 
 @lru_cache(maxsize=1)
@@ -152,13 +164,16 @@ def _compiled_frame_viterbi():
     return njit(cache=True)(_frame_viterbi)
 
 
-def _frame_viterbi(values, target, gap_id, gap_allowed, gap_costs, start_deadline):
+def _frame_viterbi(values, target, gap_id, gap_allowed, gap_costs, start_deadline, background=None):
     frames, _ = values.shape
     count = len(target)
     states = count * 2 + 1  # gap_0, label_0, gap_1, label_1, ... gap_N
     previous = np.full(states, -np.inf, dtype=np.float32)
     previous[0] = 0.0
     trace = np.zeros((frames, states), dtype=np.uint8)
+    if background is not None:
+        boundaries, emissions, opening = background
+        active = np.full(len(boundaries), -np.inf, dtype=np.float32)
     for t in range(frames):
         current = np.full(states, -np.inf, dtype=np.float32)
         for s in range(states):
@@ -174,15 +189,32 @@ def _frame_viterbi(values, target, gap_id, gap_allowed, gap_costs, start_deadlin
             label = target[s // 2] if s % 2 else gap_id
             current[s] = best + values[t, label] - (gap_costs[s // 2] if s % 2 == 0 else 0.0)
             trace[t, s] = step
+        if background is not None:
+            # Parallel to an optional gap, never to a required label. Enter
+            # from the same predecessor as silence or continue an open run.
+            # Bits 2 and 3 record the winner and the run's own backpointer.
+            for k, s in enumerate(boundaries):
+                enter = previous[s - trace[t, s]] - opening
+                if active[k] > enter:
+                    trace[t, s] |= 8
+                    enter = active[k]
+                active[k] = enter + emissions[t] - gap_costs[s // 2]
+                if active[k] > current[s]:
+                    current[s] = active[k]
+                    trace[t, s] |= 4
         previous = current
     state = states - 1 if previous[-1] > previous[-2] else states - 2
     if not np.isfinite(previous[state]):
         raise ValueError("整曲歌词声学路径不存在")
     path = np.full(frames, -1, dtype=np.int32)
+    continuing = False
     for t in range(frames - 1, -1, -1):
         if state % 2:
             path[t] = state // 2
-        state -= trace[t, state]
+        code = trace[t, state]
+        continuing = (continuing or (code & 4) != 0) and (code & 8) != 0
+        if not continuing:
+            state -= code & 3
     return path
 
 

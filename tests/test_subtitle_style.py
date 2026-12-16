@@ -86,7 +86,11 @@ class SubtitleStyleTests(unittest.TestCase):
             video, lyrics = root / "v.mp4", root / "l.txt"
             video.write_bytes(b"video")
             lyrics.write_text("原詞|中文", encoding="utf-8")
-            with patch("lyric_alignment.workflow.load_cache", return_value=result), patch.object(sync, "burn_subtitles") as burn:
+            def write_video(_video, _srt, output, **_options):
+                output.write_bytes(b"rendered video")
+
+            with patch("lyric_alignment.workflow.load_cache", return_value=result), \
+                 patch.object(sync, "burn_subtitles", side_effect=write_video) as burn:
                 sync.process_single(video, lyrics, root / "out.mp4", model_name=LYRIC_MODEL,
                                     subtitle_font="noto-jp", subtitle_size=21)
             self.assertEqual(burn.call_args.kwargs, {"subtitle_font": "noto-jp", "subtitle_size": 21})

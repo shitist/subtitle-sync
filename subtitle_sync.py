@@ -38,12 +38,18 @@ import subprocess
 import shutil
 import tempfile
 import unicodedata
+import signal
 from dataclasses import asdict, dataclass, replace
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Optional
 from asr_models import LYRIC_MODEL, SUPPORTED_MODELS, model_label
 from subtitle_style import DEFAULT_FONT, FONT_PRESETS, apply_ass_style, font_settings, subtitle_filter
+from subtitle_delivery import (
+    CommandError, JobCancelled, OutputRun, atomic_json, batch_plans, check_cancelled, job_error_log,
+    plan_output, reject_conflicts, result_exit_code, run_batch, run_item, stage, timeline_warnings,
+)
+from subtitle_media import TIMELINE_PROFILE, burn_command, check_burn_runtime, extract_command
 # 强制禁止创建软链接，绕过 Windows 恶心的权限限制
 os.environ["HF_HUB_DISABLE_SYMLINKS"] = "1"
 
@@ -54,8 +60,8 @@ if sys.platform == "win32":
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 
-TRANSCRIPT_CACHE_SCHEMA = 2
-OCR_CACHE_SCHEMA = 1
+TRANSCRIPT_CACHE_SCHEMA = 3
+OCR_CACHE_SCHEMA = 2
 DEFAULT_MIN_MATCH_SCORE = 55.0
 DEFAULT_OCR_MATCH_SCORE = 82.0
 DEFAULT_OCR_SAMPLE_INTERVAL = 0.5
@@ -153,19 +159,9 @@ class OcrLineAnchor:
 # 步骤 1: 音频提取
 # ──────────────────────────────────────────────────────────────────────────────
 
-def extract_audio(video_path: Path, output_wav: Path) -> None:
-    """用 FFmpeg 从视频中提取音频（44100Hz 立体声 WAV）。"""
-    ffmpeg_exe = _get_ffmpeg_path()
-    cmd = [
-        ffmpeg_exe, "-y",
-        "-i", str(video_path),
-        "-vn",
-        "-ar", "44100",
-        "-ac", "2",
-        "-f", "wav",
-        str(output_wav),
-    ]
-    _run(cmd, "FFmpeg 提取音频")
+def extract_audio(video_path: Path, output_wav: Path, *, sample_rate=44100, channels=2) -> None:
+    """提取第一音轨，按容器起点保留音轨延迟。"""
+    _run(extract_command(_get_ffmpeg_path(), video_path, output_wav, sample_rate, channels), "FFmpeg 提取音频")
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -270,6 +266,7 @@ def transcribe_audio(
 
     segments = []
     for i, seg in enumerate(segments_gen, 1):
+        check_cancelled()
         segments.append(seg)
         word_info = ""
         if hasattr(seg, "words") and seg.words:
@@ -331,8 +328,11 @@ def load_lyrics(lyrics_path: Path, require_pairs: bool = False) -> tuple[str, li
       世界的终结
       诞生的光芒
     """
-    with open(lyrics_path, "r", encoding="utf-8") as f:
-        physical_lines = [ln.rstrip("\r\n") for ln in f]
+    from review_project import parse_pairs, read_lyric_lines
+    if require_pairs:
+        pairs = [LyricLine(row["source"], row["text"]) for row in parse_pairs(lyrics_path)]
+        return "。".join(line.ja for line in pairs), pairs
+    physical_lines = read_lyric_lines(lyrics_path)
     raw_lines = [ln.strip() for ln in physical_lines if ln.strip()]
 
     if not raw_lines:
@@ -342,8 +342,6 @@ def load_lyrics(lyrics_path: Path, require_pairs: bool = False) -> tuple[str, li
     has_separator = any("|" in ln or "\t" in ln for ln in raw_lines)
     if has_separator:
         ja_list, zh_list = _parse_line_bilingual(raw_lines)
-        if require_pairs and not all(ja.strip() and zh.strip() for ja, zh in zip(ja_list, zh_list)):
-            raise ValueError("歌词声学对齐需要每行日文原词及其对应中文，请检查缺失的行")
         ja_prompt = "。".join(j for j in ja_list if j)
         print(f"    检测到逐行双语歌词：中文 {len(zh_list)} 行")
         return ja_prompt, [LyricLine(ja, zh) for ja, zh in zip(ja_list, zh_list)]
@@ -359,8 +357,6 @@ def load_lyrics(lyrics_path: Path, require_pairs: bool = False) -> tuple[str, li
             f"中文 {len(zh_lines)} 行 + 日文 {len(ja_lines)} 行"
         )
         if len(zh_lines) != len(ja_lines):
-            if require_pairs:
-                raise ValueError(f"中/日歌词行数不一致：中文 {len(zh_lines)} 行，日文 {len(ja_lines)} 行")
             print(f"    ⚠️  中/日行数不一致，请检查双空行分隔位置。")
         lyric_lines = [
             LyricLine(ja_lines[i] if i < len(ja_lines) else "", zh)
@@ -373,8 +369,6 @@ def load_lyrics(lyrics_path: Path, require_pairs: bool = False) -> tuple[str, li
     kana_count = sum(kana_flags)
 
     if kana_count == 0:
-        if require_pairs:
-            raise ValueError("歌词声学对齐需要中日双语歌词：先中文整块，空两行，再日文整块")
         # 纯中文
         print(f"    检测到纯中文歌词，共 {len(raw_lines)} 行")
         return "", [LyricLine("", line) for line in raw_lines]
@@ -401,8 +395,6 @@ def load_lyrics(lyrics_path: Path, require_pairs: bool = False) -> tuple[str, li
     print(f"    检测到中/日分块歌词：中文 {len(zh_lines)} 行 + 日文 {len(ja_lines)} 行")
 
     if len(zh_lines) != len(ja_lines):
-        if require_pairs:
-            raise ValueError(f"中/日歌词行数不一致：中文 {len(zh_lines)} 行，日文 {len(ja_lines)} 行；请用双空行分隔")
         print(f"    💡 中/日行数不一致，日文仅用于辅助 Whisper 识别，"
               f"最终字幕 = {len(zh_lines)} 行中文")
 
@@ -1184,16 +1176,17 @@ def scan_video_ocr(
     frame_pattern = frames_dir / "frame_%06d.jpg"
     _run(
         [
-            _get_ffmpeg_path(), "-y",
+            _get_ffmpeg_path(), "-y", "-copyts", "-start_at_zero",
             "-i", str(video_path),
-            "-vf", f"fps={fps:.6f},scale='min(1920,iw)':-2",
+            "-map", "0:V:0", "-vf", f"fps={fps:.6f},scale='min(1920,iw)':-2",
+            "-frame_pts", "1",
             "-q:v", "3",
             str(frame_pattern),
         ],
         "提取 OCR 采样画面",
     )
 
-    paths = sorted(frames_dir.glob("frame_*.jpg"))
+    paths = sorted(frames_dir.glob("frame_*.jpg"), key=lambda path: int(path.stem.split("_")[-1]))
     if not paths:
         return []
     print("    正在加载日文 OCR 模型...")
@@ -1208,6 +1201,7 @@ def scan_video_ocr(
     frames: list[OcrFrame] = []
     total = len(paths)
     for index, path in enumerate(paths):
+        check_cancelled()
         result = engine(str(path))
         texts = []
         confidences = []
@@ -1218,7 +1212,7 @@ def scan_video_ocr(
             texts.append(cleaned)
             confidences.append(round(float(confidence), 4))
         frames.append(OcrFrame(
-            time=round(index * sample_interval, 3),
+            time=round(int(path.stem.split("_")[-1]) * sample_interval, 3),
             texts=tuple(texts),
             confidences=tuple(confidences),
         ))
@@ -1647,12 +1641,14 @@ def _fmt_srt_time(seconds: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
-def generate_srt(aligned: list[AlignmentItem], output_path: Path) -> None:
+def generate_srt(aligned: list[AlignmentItem], output_path: Path, *, bom=False) -> None:
     """生成标准 SRT 字幕文件。"""
-    with open(output_path, "w", encoding="utf-8") as f:
+    timeline_warnings(aligned)
+    with open(output_path, "w", encoding="utf-8-sig" if bom else "utf-8", newline="\n") as f:
         for idx, item in enumerate(aligned, 1):
             f.write(f"{idx}\n")
-            f.write(f"{_fmt_srt_time(item.start)} --> {_fmt_srt_time(item.end)}\n")
+            end_ms = max(round(item.end * 1000), round(item.start * 1000) + 1)
+            f.write(f"{_fmt_srt_time(item.start)} --> {_fmt_srt_time(end_ms / 1000)}\n")
             f.write(f"{item.text}\n\n")
     print(f"    SRT 文件已生成: {output_path}")
 
@@ -1663,6 +1659,7 @@ def save_alignment_report(
     min_match_score: float,
     strict_anchors: bool = False,
     whisperx_backend: dict | None = None,
+    details: dict | None = None,
 ) -> dict:
     """保存逐行匹配依据与置信度，返回摘要。"""
     matched = [
@@ -1737,8 +1734,10 @@ def save_alignment_report(
         summary["whisperx_lines"] = whisperx_backend["aligned_lines"]
         summary["asr_anchor_lines"] = whisperx_backend["asr_anchor_lines"]
         summary["unresolved_lines"] = whisperx_backend["unresolved_lines"]
-    with open(output_path, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, ensure_ascii=False, indent=2)
+    if details is not None:
+        payload.update(details)
+        summary["draft"] = bool(summary.get("unresolved_lines"))
+    atomic_json(output_path, payload)
 
     print(f"    对轴报告已生成: {output_path}")
     if mode == "whisperx":
@@ -1763,6 +1762,8 @@ def save_alignment_report(
 def burn_subtitles(video_path: Path, srt_path: Path, output_path: Path, *,
                    subtitle_font: str = DEFAULT_FONT, subtitle_size: float | None = None) -> None:
     """用所选字体和字号压制硬字幕，版式沿用 FFmpeg 工具箱的 SRT 默认样式。"""
+    plan = plan_output(video_path, output_path)
+    reject_conflicts((plan.video,), (Path(video_path), Path(srt_path)))
     ffmpeg_exe = _get_ffmpeg_path()
     family, size = font_settings(subtitle_font, subtitle_size)
     with tempfile.TemporaryDirectory(prefix="subtitle_style_") as temporary:
@@ -1772,13 +1773,17 @@ def burn_subtitles(video_path: Path, srt_path: Path, output_path: Path, *,
         content = ass.read_text(encoding="utf-8-sig")
         ass.write_text(apply_ass_style(content, subtitle_font, size), encoding="utf-8")
         print(f"    字幕字体: {family}，字号: {size:g}", flush=True)
-        cmd = [
-            ffmpeg_exe, "-y", "-i", str(video_path),
-            "-vf", subtitle_filter(ass, subtitle_font),
-            "-c:v", "libx264", "-crf", "18", "-preset", "fast",
-            "-c:a", "copy", str(output_path),
-        ]
-        _run(cmd, "FFmpeg 烧入字幕")
+        with tempfile.TemporaryDirectory(prefix=".subtitle-burn-", dir=plan.video.parent) as destination:
+            temporary_video = Path(destination) / plan.video.name
+            _run(burn_command(ffmpeg_exe, video_path, subtitle_filter(ass, subtitle_font), temporary_video),
+                 "FFmpeg 烧入字幕")
+            os.replace(temporary_video, plan.video)
+
+
+def preflight_burn(video_path: Path, output_path: Path, subtitle_font: str, subtitle_size: float | None) -> None:
+    font_settings(subtitle_font, subtitle_size)
+    subtitle_filter(Path("subtitle.ass"), subtitle_font)
+    check_burn_runtime(_get_ffmpeg_path(), video_path, output_path, _run)
 
 
 def _file_fingerprint(path: Path) -> dict:
@@ -1812,8 +1817,7 @@ def save_ocr_cache(path: Path, frames: list[OcrFrame], metadata: dict) -> None:
             for frame in frames
         ],
     }
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, ensure_ascii=False, indent=2)
+    atomic_json(path, payload)
     print(f"    OCR 扫描缓存已保存: {path}")
 
 
@@ -1856,6 +1860,7 @@ def _transcript_metadata(
         "model": model_name,
         "language": "ja",
         "transcription_profile": "audio-ja-v2-no-lyric-prompt",
+        "timeline": TIMELINE_PROFILE,
         "use_vad": use_vad,
         "audio_source": audio_source,
         "video": _file_fingerprint(video_path),
@@ -1894,8 +1899,7 @@ def _transcript_segments(records: list[dict]) -> list[SimpleSegment]:
 
 def save_transcript_cache(path: Path, segments: list, metadata: dict) -> None:
     payload = {"metadata": metadata, "segments": _transcript_records(segments)}
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, ensure_ascii=False, indent=2)
+    atomic_json(path, payload)
     print(f"    转录缓存已保存: {path}")
 
 
@@ -1932,15 +1936,13 @@ def process_single(
     ocr_sample_interval: float = DEFAULT_OCR_SAMPLE_INTERVAL,
     subtitle_font: str = DEFAULT_FONT,
     subtitle_size: float | None = None,
-) -> None:
+    *,
+    project_options: dict | None = None,
+):
     """处理单个视频文件。"""
-    video_path  = Path(video_path)
+    video_path = Path(video_path)
     lyrics_path = Path(lyrics_path)
-
-    if output_path is None:
-        output_path = video_path.parent / f"{video_path.stem}_subtitled{video_path.suffix}"
-    output_path = Path(output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+    plan = plan_output(video_path, output_path, no_burn=no_burn)
 
     if audio_source not in {"vocals", "original"}:
         raise ValueError(f"不支持的音源模式: {audio_source}")
@@ -1951,128 +1953,121 @@ def process_single(
         if ocr_assist:
             raise ValueError("歌词声学对齐模式不使用画面歌词辅助，请关闭该选项")
         from lyric_alignment.workflow import process_known_lyrics
+        options = {} if project_options is None else {"project_options": project_options}
         return process_known_lyrics(
-            video_path, lyrics_path, output_path, audio_source=audio_source,
+            video_path, lyrics_path, plan.video, audio_source=audio_source,
             no_burn=no_burn, refresh=refresh_transcript, helpers=sys.modules[__name__],
-            subtitle_font=subtitle_font, subtitle_size=subtitle_size,
+            subtitle_font=subtitle_font, subtitle_size=subtitle_size, **options,
         )
 
+    if project_options and (project_options.get("recompute") or project_options.get("experimental")):
+        raise ValueError("局部重算和实验选项仅适用于歌词声学对齐模式")
+    allow_partial = bool(project_options and project_options.get("allow_partial"))
+    from mv_whisperx import align_lyrics as align_mv, metadata as mv_metadata, load_cache as load_mv_cache
     _banner(f"处理: {video_path.name}")
     total_steps = 8 if ocr_assist else 7
-
-    with tempfile.TemporaryDirectory(prefix="subtitle_sync_") as _tmpdir:
-        tmpdir = Path(_tmpdir)
-
-        _step(1, total_steps, "加载歌词")
+    cache_path = plan.root / "whisper.json"
+    ocr_cache_path = plan.root / "ocr.json" if ocr_assist else None
+    cache_paths = (cache_path, ocr_cache_path) if ocr_assist else (cache_path,)
+    reject_conflicts(cache_paths, (video_path, lyrics_path))
+    with OutputRun(plan, inputs=(video_path, lyrics_path)) as delivery:
+        _step(1, total_steps, "加载歌词", stage_id="lyrics")
         _ja_prompt, lyric_lines = load_lyrics(lyrics_path, require_pairs=True)
-        from mv_whisperx import align_lyrics as align_mv, metadata as mv_metadata, load_cache as load_mv_cache
-        cache_path = output_path.with_suffix(".whisper.json")
+        if not no_burn:
+            preflight_burn(video_path, plan.video, subtitle_font, subtitle_size)
         metadata = _transcript_metadata(
             video_path,
             use_vad=not no_vad,
             audio_source=audio_source,
             model_name=model_name,
         )
-        segments = None if refresh_transcript else load_transcript_cache(cache_path, metadata)
-        report_path = output_path.with_suffix(".alignment.json")
-        alignment_metadata = mv_metadata(metadata, lyric_lines)
-        cached_alignment = None if refresh_transcript else load_mv_cache(report_path, alignment_metadata, lyric_lines,
-                                                                        sys.modules[__name__])
-        if segments is None or cached_alignment is None:
-            _step(2, total_steps, "提取音频")
-            audio_wav = tmpdir / "audio.wav"
-            extract_audio(video_path, audio_wav)
-
-            if audio_source == "vocals":
-                _step(3, total_steps, "Demucs 人声分离")
-                transcription_audio = separate_vocals(audio_wav, tmpdir)
-            else:
-                _step(3, total_steps, "使用原始混合音频（跳过 Demucs）")
-                transcription_audio = audio_wav
-
-        else:
-            _step(2, total_steps, "复用 WhisperX 歌词对齐缓存，跳过音频提取")
-            _step(3, total_steps, "复用 WhisperX 歌词对齐缓存，跳过人声分离")
-
-        if segments is None:
-            _step(4, total_steps, f"{model_label(model_name)} 日语识别")
-            segments = transcribe_audio(
-                transcription_audio,
-                model_name=model_name,
-                use_vad=not no_vad,
-            )
-            save_transcript_cache(cache_path, segments, metadata)
-        else:
-            _step(4, total_steps, "复用转录缓存，跳过识别")
-
-        _step(5, total_steps, "WhisperX 日文歌词声学对齐")
+        alignment_metadata = mv_metadata(metadata, lyric_lines, min_match_score)
+        cached_alignment = None if refresh_transcript else load_mv_cache(
+            plan.report, alignment_metadata, lyric_lines, sys.modules[__name__])
         if cached_alignment is not None:
             aligned, whisperx_backend = cached_alignment
-            print("    复用 WhisperX 歌词对齐缓存")
+            _step(5, total_steps, "复用 WhisperX 歌词对齐缓存", stage_id="align")
         else:
-            alignment_audio = tmpdir / "alignment.wav"
-            _run([_get_ffmpeg_path(), "-y", "-i", str(transcription_audio), "-ar", "16000", "-ac", "1",
-                  str(alignment_audio)], "准备 WhisperX 对齐音频")
-            aligned, whisperx_backend = align_mv(alignment_audio, segments, lyric_lines, min_match_score,
-                                                sys.modules[__name__])
+            segments = None if refresh_transcript else load_transcript_cache(cache_path, metadata)
+            with delivery.workspace("audio") as tmpdir:
+                audio_wav = tmpdir / "audio.wav"
+                _step(2, total_steps, "提取音频", stage_id="prepare_audio")
+                if audio_source == "vocals":
+                    extract_audio(video_path, audio_wav)
+                    _step(3, total_steps, "Demucs 人声分离", stage_id="separate_audio")
+                    vocals = separate_vocals(audio_wav, tmpdir)
+                    alignment_audio = tmpdir / "alignment.wav"
+                    _run(extract_command(_get_ffmpeg_path(), vocals, alignment_audio, 16000, 1),
+                         "准备 WhisperX 对齐音频")
+                else:
+                    _step(3, total_steps, "使用原始混合音频", stage_id="prepare_audio")
+                    extract_audio(video_path, audio_wav, sample_rate=16000, channels=1)
+                    alignment_audio = audio_wav
+                if segments is None:
+                    _step(4, total_steps, f"{model_label(model_name)} 日语识别", stage_id="transcribe")
+                    segments = transcribe_audio(alignment_audio, model_name=model_name, use_vad=not no_vad)
+                    save_transcript_cache(cache_path, segments, metadata)
+                else:
+                    _step(4, total_steps, "复用转录缓存", stage_id="transcribe")
+                _step(5, total_steps, "WhisperX 日文歌词声学对齐", stage_id="align")
+                aligned, whisperx_backend = align_mv(alignment_audio, segments, lyric_lines, min_match_score,
+                                                    sys.modules[__name__])
             whisperx_backend["metadata"] = alignment_metadata
             whisperx_backend["items"] = [asdict(item) for item in aligned]
-        if whisperx_backend["unresolved_lines"]:
-            save_alignment_report(aligned, report_path, min_match_score, whisperx_backend=whisperx_backend)
-            missing = ", ".join(map(str, whisperx_backend["unresolved_lines"]))
-            raise RuntimeError(f"WhisperX 未定位到歌词第 {missing} 行，详情见 {report_path}")
-
-        ocr_cache_path = None
+        missing = whisperx_backend["unresolved_lines"]
+        acoustic = aligned
+        visual = []
         if ocr_assist:
-            ocr_cache_path = output_path.with_suffix(".ocr.json")
             ocr_metadata = _ocr_metadata(video_path, ocr_sample_interval)
             ocr_frames = None if refresh_ocr else load_ocr_cache(
                 ocr_cache_path,
                 ocr_metadata,
             )
             if ocr_frames is None:
-                _step(6, total_steps, "扫描画面歌词")
-                ocr_frames = scan_video_ocr(
-                    video_path,
-                    tmpdir,
-                    sample_interval=ocr_sample_interval,
-                )
+                _step(6, total_steps, "扫描画面歌词", stage_id="ocr")
+                with delivery.workspace("ocr") as temporary:
+                    ocr_frames = scan_video_ocr(video_path, temporary, sample_interval=ocr_sample_interval)
                 save_ocr_cache(ocr_cache_path, ocr_frames, ocr_metadata)
             else:
-                _step(6, total_steps, "复用 OCR 缓存，跳过画面扫描")
-            ocr_anchors = build_ocr_line_anchors(
-                ocr_frames,
-                lyric_lines,
-                aligned,
-            )
-            aligned = apply_ocr_timing_assist(aligned, ocr_anchors)
+                _step(6, total_steps, "复用 OCR 缓存", stage_id="ocr")
+            # OCR remains an independently reviewable source. A known missing
+            # acoustic line has no timing interval the visual rule can refine.
+            if not missing:
+                ocr_anchors = build_ocr_line_anchors(ocr_frames, lyric_lines, aligned)
+                visual = [asdict(anchor) for anchor in ocr_anchors]
+                aligned = apply_ocr_timing_assist(aligned, ocr_anchors)
 
-        # 生成 SRT（始终保存到输出视频同目录）
-        srt_path = output_path.with_suffix(".srt")
-        generate_srt(aligned, srt_path)
-
+        export_items = [item for item in aligned if item.status != "unresolved"]
+        mapping, cue_id = [], 0
+        for index, (item, original) in enumerate(zip(aligned, acoustic), 1):
+            present = item.status != "unresolved"
+            cue_id += present
+            mapping.append({"line": index, "srt": cue_id if present else None,
+                            "acoustic": {"start": original.start, "end": original.end},
+                            "display": {"start": item.start, "end": item.end}})
         report_step = 7 if ocr_assist else 6
-        _step(report_step, total_steps, "生成对轴置信度报告")
-        summary = save_alignment_report(aligned, report_path, min_match_score, whisperx_backend=whisperx_backend)
+        _step(report_step, total_steps, "生成 SRT 和对轴报告", stage_id="write_subtitles")
+        save_alignment_report(aligned, delivery.report, min_match_score, strict_anchors=True,
+                              whisperx_backend=whisperx_backend,
+                              details={"line_mapping": mapping, "visual_anchors": visual,
+                                       "timeline_warnings": timeline_warnings(export_items)})
+        if not export_items:
+            ids = ", ".join(map(str, missing))
+            raise RuntimeError(f"WhisperX 未定位到歌词第 {ids} 行，详情见 {delivery.report}")
+        generate_srt(export_items, delivery.srt)
 
-        if no_burn:
-            _step(total_steps, total_steps, "仅生成 SRT，跳过视频烧录")
-        else:
-            _step(total_steps, total_steps, "FFmpeg 烧入硬字幕")
-            burn_subtitles(video_path, srt_path, output_path,
+        artifacts = ("srt", "report")
+        if not no_burn and (not missing or allow_partial):
+            _step(total_steps, total_steps, "FFmpeg 烧入硬字幕", stage_id="burn")
+            burn_subtitles(video_path, delivery.srt, delivery.video,
                            subtitle_font=subtitle_font, subtitle_size=subtitle_size)
-
-    print()
-    if not no_burn:
-        print(f"  ✅ 完成！输出文件: {output_path}")
-    else:
-        print("  ✅ 对轴完成（未烧录视频）")
-    print(f"  📄 SRT 文件: {srt_path}")
-    print(f"  📊 对轴报告: {report_path}")
-    print(f"  ♻️  转录缓存: {cache_path}")
-    if ocr_cache_path is not None:
-        print(f"  👁️  画面文字缓存: {ocr_cache_path}")
-    print()
+            artifacts += ("video",)
+        stage("commit", "提交导出文件")
+        status = "draft" if missing else "success"
+        outputs = delivery.publish_draft(artifacts=artifacts) if missing else delivery.commit(artifacts=artifacts)
+        print(f"  SRT 文件: {outputs['srt']}\n  对轴报告: {outputs['report']}", flush=True)
+        message = f"草稿缺少歌词第 {', '.join(map(str, missing))} 行" if missing else None
+        return delivery.make_result(status, outputs, message)
 
 
 def process_batch(
@@ -2090,80 +2085,96 @@ def process_batch(
     ocr_sample_interval: float = DEFAULT_OCR_SAMPLE_INTERVAL,
     subtitle_font: str = DEFAULT_FONT,
     subtitle_size: float | None = None,
-) -> None:
+    *,
+    project_options: dict | None = None,
+    cancel_file: Path | None = None,
+    retry_results: Path | None = None,
+) -> dict:
     """批量处理目录下的所有视频文件。"""
-    video_dir  = Path(video_dir)
     lyrics_dir = Path(lyrics_dir)
-
-    if output_dir is None:
-        output_dir = video_dir / "output"
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".mov", ".flv", ".webm", ".m4v"}
-    videos = sorted(f for f in video_dir.iterdir() if f.suffix.lower() in VIDEO_EXTS)
-
-    if not videos:
-        print(f"❌ 未在 {video_dir} 找到视频文件。")
-        return
-
-    print(f"📁 找到 {len(videos)} 个视频文件")
-    skipped = 0
-
-    for video_path in videos:
+    if project_options and project_options.get("recompute"):
+        raise ValueError("局部重算仅适用于单文件模式")
+    entries = []
+    for video_path, plan in batch_plans(video_dir, output_dir, no_burn=no_burn):
         lyrics_path = lyrics_dir / f"{video_path.stem}.txt"
-        if not lyrics_path.exists():
-            print(f"  ⚠️  跳过 {video_path.name}（未找到歌词文件 {lyrics_path.name}）")
-            skipped += 1
-            continue
+        if not lyrics_path.is_file():
+            lyrics_path = lyrics_path.with_suffix(".lrc")
+        skip = None if lyrics_path.is_file() else f"未找到 {video_path.stem}.txt 或 {video_path.stem}.lrc"
+        entries.append((video_path, plan, lyrics_path, skip))
 
-        output_path = output_dir / f"{video_path.stem}_subtitled{video_path.suffix}"
-        try:
-            process_single(
-                video_path,
-                lyrics_path,
-                output_path,
-                no_vad=no_vad,
-                no_burn=no_burn,
-                refresh_transcript=refresh_transcript,
-                audio_source=audio_source,
-                model_name=model_name,
-                min_match_score=min_match_score,
-                ocr_assist=ocr_assist,
-                refresh_ocr=refresh_ocr,
-                ocr_sample_interval=ocr_sample_interval,
-                subtitle_font=subtitle_font,
-                subtitle_size=subtitle_size,
-            )
-        except Exception as e:
-            print(f"  ❌ 处理 {video_path.name} 时出错: {e}")
+    def process(video, plan, lyrics):
+        return process_single(video, lyrics, plan.video, no_vad=no_vad, no_burn=no_burn,
+                              refresh_transcript=refresh_transcript, audio_source=audio_source,
+                              model_name=model_name, min_match_score=min_match_score, ocr_assist=ocr_assist,
+                              refresh_ocr=refresh_ocr, ocr_sample_interval=ocr_sample_interval,
+                              subtitle_font=subtitle_font, subtitle_size=subtitle_size,
+                              project_options=project_options)
 
-    print(f"\n✅ 批量处理完成（跳过 {skipped} 个，输出目录: {output_dir}）")
+    if model_name == LYRIC_MODEL and len(entries) > 1:
+        from lyric_alignment.backend import batch_session
+        with batch_session():
+            return run_batch(entries, process, cancel_file=cancel_file, retry_results=retry_results)
+    return run_batch(entries, process, cancel_file=cancel_file, retry_results=retry_results)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
 # 工具函数
 # ──────────────────────────────────────────────────────────────────────────────
 
-def _run(cmd: list[str], label: str) -> None:
-    """运行子进程，失败时打印详细错误信息。"""
+def _stop_command(process):
+    if process.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True, timeout=5,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        if process.poll() is None:
+            process.kill()
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def _run(cmd: list[str], label: str) -> subprocess.CompletedProcess:
+    """运行子进程，保留原始返回码和完整输出。"""
+    check_cancelled()
+    spawn_options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
     try:
-        result = subprocess.run(
-            cmd,
-            check=True,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-    except subprocess.CalledProcessError as e:
-        print(f"\n❌ [{label}] 命令失败:")
-        print(f"   命令: {' '.join(cmd)}")
-        if e.stderr:
-            print(f"   错误信息 (最后2000字符):\n{e.stderr[-2000:]}")
-        sys.exit(1)
-    except FileNotFoundError:
-        _die(f"命令未找到: {cmd[0]}（请确认已安装并在 PATH 中）")
+        process = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   encoding="utf-8", errors="replace", **spawn_options)
+    except OSError as error:
+        raise CommandError(f"{label}启动失败", cmd, None, stderr=str(error)) from error
+    cancelled = None
+    with process:
+        try:
+            while True:
+                try:
+                    stdout, stderr = process.communicate(timeout=0.25)
+                    break
+                except subprocess.TimeoutExpired:
+                    check_cancelled()
+        except (JobCancelled, KeyboardInterrupt) as error:
+            cancelled = error
+            _stop_command(process)
+            stdout, stderr = process.communicate()
+    if process.returncode or cancelled is not None:
+        log = job_error_log()
+        if log is not None:
+            try:
+                with log.open("a", encoding="utf-8") as handle:
+                    handle.write(f"{label}\n命令: {cmd!r}\n子进程返回码: {process.returncode}\n"
+                                 f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}\n")
+            except OSError:
+                log = None
+        if cancelled is not None:
+            cancelled.returncode = process.returncode
+            raise cancelled
+        raise CommandError(label, cmd, process.returncode, stdout, stderr, log)
+    return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
 
 
 def _get_ffmpeg_path() -> str:
@@ -2207,8 +2218,7 @@ def _get_ffmpeg_path() -> str:
 
 
 def _die(msg: str) -> None:
-    print(f"\n❌ 错误: {msg}")
-    sys.exit(1)
+    raise RuntimeError(msg)
 
 
 def _banner(msg: str) -> None:
@@ -2218,15 +2228,23 @@ def _banner(msg: str) -> None:
     print(sep)
 
 
-def _step(current: int, total: int, label: str) -> None:
-    print(f"\n  [{current}/{total}] {label}...")
+def _step(current: int, total: int, label: str, *, stage_id: str | None = None) -> None:
+    stage(stage_id or f"step_{current}", label, current, total)
+    print(f"\n  [{current}/{total}] {label}...", flush=True)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
 # CLI 入口
 # ──────────────────────────────────────────────────────────────────────────────
 
-def main() -> None:
+def _job_outputs(plan):
+    names = ("whisper.json", "ocr.json", "speech.json", "review.json", "review.previous.json",
+             "alignment.json", "delivery.json")
+    return (plan.video, plan.srt, *(plan.root / name for name in names),
+            *(plan.video.with_suffix("." + name) for name in names), plan.root / "pending.json")
+
+
+def main() -> int:
     parser = argparse.ArgumentParser(
         prog="subtitle_sync",
         description="MV 歌词打轴与视频自动字幕工具",
@@ -2255,7 +2273,7 @@ def main() -> None:
     # ── 单文件模式 ────────────────────────────────────────────────
     parser.add_argument("--video",   help="输入视频文件路径")
     parser.add_argument("--lyrics",  help="中日双语歌词文本（UTF-8，支持整块或日文|中文逐行格式）")
-    parser.add_argument("--output",  help="输出视频路径（默认: 原文件名_subtitled + 原扩展名）")
+    parser.add_argument("--output",  help="输出视频路径（默认: 原文件名_subtitled.mp4）")
     parser.add_argument("--task", choices=("lyrics", "speech"), default="lyrics",
                         help="lyrics：歌词打轴；speech：视频自动字幕（WhisperX）")
     parser.add_argument("--language", default="auto", help="视频自动字幕识别语言：auto 或语言代码（如 ja/en/zh）")
@@ -2304,6 +2322,10 @@ def main() -> None:
     parser.add_argument("--video-dir",  help="视频文件目录（批量模式）")
     parser.add_argument("--lyrics-dir", help="歌词文件目录（批量模式）")
     parser.add_argument("--output-dir", help="输出目录（批量模式，默认: video-dir/output）")
+    parser.add_argument("--project-options", type=Path, help="项目选项 JSON 文件")
+    parser.add_argument("--cancel-file", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--job-results", type=Path, help="保存本次逐项处理结果的 JSON 文件")
+    parser.add_argument("--retry-results", type=Path, help="仅重试指定批量结果 JSON 的失败或取消项")
 
     args = parser.parse_args()
 
@@ -2313,6 +2335,61 @@ def main() -> None:
         parser.error(str(error))
     if not 0 <= args.min_match_score <= 100:
         parser.error("--min-match-score 必须在 0 到 100 之间")
+    if args.retry_results and not args.batch:
+        parser.error("--retry-results 仅适用于批量模式")
+    project_options = None
+    if args.project_options is not None:
+        try:
+            project_options = json.loads(args.project_options.read_text(encoding="utf-8-sig"))
+            if not isinstance(project_options, dict):
+                raise ValueError("内容须为 JSON 对象")
+            for name in ("experimental", "allow_partial"):
+                if name in project_options and type(project_options[name]) is not bool:
+                    raise ValueError(f"{name} 须为布尔值")
+            recompute = project_options.get("recompute")
+            if recompute is not None and (not isinstance(recompute, list) or len(recompute) != 2
+                    or any(type(line) is not int for line in recompute) or not 1 <= recompute[0] <= recompute[1]):
+                raise ValueError("recompute 须为从 1 编号且依序排列的起止行号")
+        except (OSError, ValueError) as error:
+            parser.error(f"--project-options {error}")
+
+    if args.job_results:
+        protected = [path for path in (args.cancel_file, args.retry_results, args.project_options) if path]
+        try:
+            if args.batch and args.video_dir:
+                planned = batch_plans(args.video_dir, args.output_dir, no_burn=args.no_burn)
+                for video, plan in planned:
+                    protected.extend((video, *_job_outputs(plan)))
+                    if args.lyrics_dir:
+                        protected.extend(Path(args.lyrics_dir) / (video.stem + suffix) for suffix in (".txt", ".lrc"))
+            elif args.video:
+                plan = plan_output(args.video, args.output, no_burn=args.no_burn)
+                protected.extend((Path(args.video), *_job_outputs(plan)))
+                if args.lyrics:
+                    protected.append(Path(args.lyrics))
+            reject_conflicts((args.job_results,), protected)
+        except (OSError, ValueError) as error:
+            parser.error(f"--job-results {error}")
+
+    def finish_single(action):
+        item = run_item(Path(args.video), action, cancel_file=args.cancel_file)
+        if args.job_results:
+            atomic_json(args.job_results, item.to_dict())
+        return result_exit_code(item)
+
+    def finish_batch(action):
+        try:
+            result = action()
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print(str(error), file=sys.stderr, flush=True)
+            return 1
+        if not isinstance(result, dict):
+            return 0
+        if result.get("message"):
+            print(result["message"], flush=True)
+        if args.job_results:
+            atomic_json(args.job_results, result)
+        return result["exit_code"]
 
     if args.task == "speech":
         from speech_catalog import LANGUAGE_CODES
@@ -2329,50 +2406,29 @@ def main() -> None:
         if args.batch:
             if not args.video_dir:
                 parser.error("批量模式需要指定 --video-dir")
-            process_speech_batch(Path(args.video_dir), Path(args.output_dir) if args.output_dir else None, **options)
-        else:
-            if not args.video:
-                parser.error("单文件模式需要指定 --video")
-            process_video(Path(args.video), Path(args.output) if args.output else None, **options)
-        return
+            return finish_batch(lambda: process_speech_batch(
+                Path(args.video_dir), Path(args.output_dir) if args.output_dir else None,
+                cancel_file=args.cancel_file, retry_results=args.retry_results, **options))
+        if not args.video:
+            parser.error("单文件模式需要指定 --video")
+        return finish_single(lambda: process_video(
+            Path(args.video), Path(args.output) if args.output else None, return_result=True, **options))
 
+    options = dict(no_vad=args.no_vad, no_burn=args.no_burn, refresh_transcript=args.refresh_transcript,
+                   audio_source=args.audio_source, model_name=args.model, min_match_score=args.min_match_score,
+                   ocr_assist=args.ocr_assist, refresh_ocr=args.refresh_ocr, subtitle_font=args.subtitle_font,
+                   subtitle_size=args.subtitle_size, project_options=project_options)
     if args.batch:
         if not args.video_dir or not args.lyrics_dir:
             parser.error("批量模式需要同时指定 --video-dir 和 --lyrics-dir")
-        process_batch(
-            Path(args.video_dir),
-            Path(args.lyrics_dir),
-            Path(args.output_dir) if args.output_dir else None,
-            no_vad=args.no_vad,
-            no_burn=args.no_burn,
-            refresh_transcript=args.refresh_transcript,
-            audio_source=args.audio_source,
-            model_name=args.model,
-            min_match_score=args.min_match_score,
-            ocr_assist=args.ocr_assist,
-            refresh_ocr=args.refresh_ocr,
-            subtitle_font=args.subtitle_font,
-            subtitle_size=args.subtitle_size,
-        )
-    else:
-        if not args.video or not args.lyrics:
-            parser.error("单文件模式需要同时指定 --video 和 --lyrics")
-        process_single(
-            Path(args.video),
-            Path(args.lyrics),
-            Path(args.output) if args.output else None,
-            no_vad=args.no_vad,
-            no_burn=args.no_burn,
-            refresh_transcript=args.refresh_transcript,
-            audio_source=args.audio_source,
-            model_name=args.model,
-            min_match_score=args.min_match_score,
-            ocr_assist=args.ocr_assist,
-            refresh_ocr=args.refresh_ocr,
-            subtitle_font=args.subtitle_font,
-            subtitle_size=args.subtitle_size,
-        )
+        return finish_batch(lambda: process_batch(
+            Path(args.video_dir), Path(args.lyrics_dir), Path(args.output_dir) if args.output_dir else None,
+            cancel_file=args.cancel_file, retry_results=args.retry_results, **options))
+    if not args.video or not args.lyrics:
+        parser.error("单文件模式需要同时指定 --video 和 --lyrics")
+    return finish_single(lambda: process_single(
+        Path(args.video), Path(args.lyrics), Path(args.output) if args.output else None, **options))
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

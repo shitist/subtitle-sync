@@ -5,15 +5,17 @@ import gc
 import json
 import math
 import re
-import tempfile
 from importlib.metadata import version
 from pathlib import Path
 
 from asr_models import WHISPER_MODELS
 from speech_catalog import ALIGN_MODELS, LANGUAGE_CODES, language_label
+from subtitle_delivery import OutputRun, atomic_json, batch_plans, check_cancelled, plan_output, reject_conflicts
+from subtitle_delivery import run_batch, stage, timeline_warnings
+from subtitle_media import TIMELINE_PROFILE
 from subtitle_style import DEFAULT_FONT
 
-PROFILE = "speech-whisperx-v1"
+PROFILE = "speech-whisperx-v2-timeline"
 NO_SPACE_LANGUAGES = {"ja", "zh", "yue", "th", "lo", "my"}
 
 
@@ -37,6 +39,7 @@ def choose_words(original: dict, aligned: dict | None) -> tuple[list[dict], str]
             return [dict(w, stage="aligned") for w in words], "aligned"
     words = original.get("words", [])
     if (words and all(_valid_span(w) for w in words)
+            and all(a["start"] <= b["start"] for a, b in zip(words, words[1:]))
             and _text_key("".join(w["word"] for w in words)) == _text_key(original["text"])):
         return [dict(w, stage="asr") for w in words], "asr"
     if original["text"].strip() and _valid_span(original):
@@ -78,13 +81,16 @@ def make_cues(words: list[dict], language: str) -> list[dict]:
         if first["end"] > second["start"]:
             first.setdefault("flags", []).append("overlapping_cues")
             second.setdefault("flags", []).append("overlapping_cues")
+    for cue in cues:
+        text = cue["text"]
+        speed = len(text) / (cue["end"] - cue["start"])
+        cue["characters_per_second"] = round(speed, 2)
+        cue["longest_line_chars"] = max(map(len, text.splitlines()), default=0)
+        if speed > (13 if compact else 20):
+            cue.setdefault("flags", []).append("high_reading_speed")
+        if cue["longest_line_chars"] > (28 if compact else 42):
+            cue.setdefault("flags", []).append("long_line")
     return cues
-
-
-def _write_json(path: Path, data: dict) -> None:
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    temporary.replace(path)
 
 
 def transcribe(audio_path: Path, model_name: str, language: str, use_vad: bool) -> dict:
@@ -102,6 +108,7 @@ def transcribe(audio_path: Path, model_name: str, language: str, use_vad: bool) 
         )
         rows = []
         for segment in segments:
+            check_cancelled()
             rows.append({"start": segment.start, "end": segment.end, "text": segment.text,
                          "words": [{"word": w.word, "start": w.start, "end": w.end,
                                     "score": w.probability} for w in (segment.words or [])]})
@@ -117,15 +124,26 @@ def transcribe(audio_path: Path, model_name: str, language: str, use_vad: bool) 
 def refine(audio_path: Path, transcript: dict) -> tuple[list[dict], dict]:
     language = transcript["language"]
     model_id = ALIGN_MODELS.get(language)
-    report = {"model": model_id, "aligned_segments": 0, "asr_segments": 0, "errors": []}
+    report = {"model": model_id, "aligned_segments": 0, "asr_segments": 0, "errors": [],
+              "fallback_segments": [], "unresolved_segments": []}
     segments = transcript["segments"]
     if not segments:
         return [], report
+
+    def record_fallback(index, original, mode, reason):
+        if not original["text"].strip():
+            return
+        row = {"segment": index + 1, "start": original.get("start"), "end": original.get("end"),
+               "mode": mode, "reason": reason}
+        report["fallback_segments" if mode != "empty" else "unresolved_segments"].append(row)
+
     if not model_id:
         print(f"    对齐模型: {language_label(language)} 没有配置模型。", flush=True)
         words = []
-        for original in segments:
-            selected, _ = choose_words(original, None)
+        for index, original in enumerate(segments):
+            check_cancelled()
+            selected, mode = choose_words(original, None)
+            record_fallback(index, original, mode, "no_alignment_model")
             words.extend(selected)
         report["asr_segments"] = len(segments)
         return words, report
@@ -144,7 +162,9 @@ def refine(audio_path: Path, transcript: dict) -> tuple[list[dict], dict]:
     all_words = []
     try:
         for index, original in enumerate(segments):
+            check_cancelled()
             aligned = None
+            fallback_reason = "incomplete_word_alignment"
             if model is not None:
                 # Include neighboring audio so a coarse ASR boundary can move.
                 start = max(0.0, original["start"] - 0.5)
@@ -165,9 +185,12 @@ def refine(audio_path: Path, transcript: dict) -> tuple[list[dict], dict]:
                     aligned = {"words": local_words}
                 except (ValueError, RuntimeError) as error:
                     report["errors"].append({"segment": index, "error": str(error)})
+                    fallback_reason = "alignment_error"
             words, stage = choose_words(original, aligned)
             if aligned is not None and stage != "aligned":
                 report["errors"].append({"segment": index, "error": "incomplete_word_alignment"})
+            if stage != "aligned":
+                record_fallback(index, original, stage, fallback_reason)
             report["aligned_segments" if stage == "aligned" else "asr_segments"] += 1
             all_words.extend(words)
             print(f"视频字幕进度: 对齐时间轴 {index + 1}/{len(segments)}", flush=True)
@@ -180,81 +203,91 @@ def refine(audio_path: Path, transcript: dict) -> tuple[list[dict], dict]:
 
 
 def process_video(video: Path, output: Path | None, *, helpers, model_name="large-v3", language="auto",
-                  no_vad=False, no_burn=False, refresh=False, subtitle_font=DEFAULT_FONT, subtitle_size=None):
+                  no_vad=False, no_burn=False, refresh=False, subtitle_font=DEFAULT_FONT, subtitle_size=None,
+                  return_result=False):
     if model_name not in WHISPER_MODELS:
         raise ValueError("视频自动字幕请选择 Whisper 模型")
     if language not in ("auto", *LANGUAGE_CODES):
         raise ValueError(f"不支持的识别语言: {language}")
     video = Path(video)
-    if not video.is_file():
-        raise FileNotFoundError(video)
-    output = Path(output) if output else video.with_name(f"{video.stem}_subtitled{video.suffix}")
-    output.parent.mkdir(parents=True, exist_ok=True)
+    plan = plan_output(video, output, no_burn=no_burn)
+    cache = plan.root / "speech.json"
+    reject_conflicts((cache,), (video,))
+    with OutputRun(plan, inputs=(video,)) as delivery:
+        if not no_burn:
+            helpers.preflight_burn(video, plan.video, subtitle_font, subtitle_size)
+        helpers._banner(f"处理: {video.name}")
+        result, report = _process_video(video, cache, delivery, helpers, model_name, language, no_vad, no_burn,
+                                        refresh, subtitle_font, subtitle_size)
+    return result if return_result else report
+
+
+def _process_video(video, cache, delivery, helpers, model_name, language, no_vad, no_burn,
+                   refresh, subtitle_font, subtitle_size):
     metadata = {"profile": PROFILE, "video": helpers._file_fingerprint(video), "model": model_name,
                 "language": language, "vad": not no_vad,
                 "whisperx": version("whisperx"), "faster_whisper": version("faster-whisper")}
-    cache = output.with_suffix(".speech.json")
     cached = cached_transcript = None
     if not refresh and cache.is_file():
         try:
             candidate = json.loads(cache.read_text(encoding="utf-8"))
-            if candidate.get("metadata") == metadata:
-                cached_transcript = candidate.get("transcript")
-                if "words" in candidate and "alignment" in candidate:
+            if isinstance(candidate, dict) and candidate.get("metadata") == metadata:
+                transcript = candidate.get("transcript")
+                if isinstance(transcript, dict) and isinstance(transcript.get("language"), str):
+                    if isinstance(transcript.get("segments"), list):
+                        cached_transcript = transcript
+                if (isinstance(transcript, dict) and isinstance(transcript.get("language"), str)
+                        and isinstance(candidate.get("words"), list) and isinstance(candidate.get("alignment"), dict)):
                     cached = candidate
         except (OSError, ValueError):
             pass
-    helpers._banner(f"处理: {video.name}")
     if cached is None:
-        with tempfile.TemporaryDirectory(prefix="subtitle_speech_") as temp:
-            audio = Path(temp) / "speech.wav"
-            helpers._step(1, 5, "提取音频")
-            helpers._run([helpers._get_ffmpeg_path(), "-y", "-i", str(video), "-vn", "-ar", "16000",
-                          "-ac", "1", str(audio)], "提取音频")
-            helpers._step(2, 5, "识别语音")
-            transcript = cached_transcript or transcribe(audio, model_name, language, not no_vad)
-            _write_json(cache, {"metadata": metadata, "transcript": transcript})
+        with delivery.workspace("audio") as temp:
+            audio = temp / "speech.wav"
+            helpers._step(1, 5, "提取音频", stage_id="prepare_audio")
+            helpers.extract_audio(video, audio, sample_rate=16000, channels=1)
+            helpers._step(2, 5, "复用转录缓存" if cached_transcript else "识别语音", stage_id="transcribe")
+            if cached_transcript:
+                transcript = cached_transcript
+            else:
+                transcript = transcribe(audio, model_name, language, not no_vad)
+                atomic_json(cache, {"metadata": metadata, "transcript": transcript})
             print(f"    检测到语言: {language_label(transcript['language'])}", flush=True)
-            helpers._step(3, 5, "对齐时间轴")
+            helpers._step(3, 5, "对齐时间轴", stage_id="align")
             words, alignment = refine(audio, transcript)
             cached = {"metadata": metadata, "transcript": transcript, "words": words, "alignment": alignment}
-            _write_json(cache, cached)
+            atomic_json(cache, cached)
     else:
         print("    复用视频字幕缓存", flush=True)
-    helpers._step(4, 5, "生成字幕")
+    helpers._step(4, 5, "生成字幕", stage_id="write_subtitles")
     cues = make_cues(cached["words"], cached["transcript"]["language"])
-    if not cues:
-        raise ValueError("未识别到有效语音，未生成字幕。")
-    srt = output.with_suffix(".srt")
-    with srt.open("w", encoding="utf-8-sig", newline="\n") as handle:
-        for index, cue in enumerate(cues, 1):
-            handle.write(f"{index}\n{helpers._fmt_srt_time(cue['start'])} --> "
-                         f"{helpers._fmt_srt_time(cue['end'])}\n{cue['text']}\n\n")
-    report = {"profile": PROFILE, "language": cached["transcript"]["language"],
+    aligned = [helpers.AlignmentItem(cue["start"], cue["end"], cue["text"]) for cue in cues]
+    draft = bool(cached["alignment"].get("unresolved_segments"))
+    compact = cached["transcript"]["language"] in NO_SPACE_LANGUAGES
+    report = {"profile": PROFILE, "language": cached["transcript"]["language"], "timeline": TIMELINE_PROFILE,
               "models": {"recognizer": model_name, "aligner": cached["alignment"]["model"]},
-              "summary": {"line_count": len(cues), **cached["alignment"]}, "lines": cues}
-    _write_json(output.with_suffix(".alignment.json"), report)
-    print(f"    SRT 文件: {srt}", flush=True)
-    helpers._step(5, 5, "完成" if no_burn else "导出视频")
-    if not no_burn:
-        helpers.burn_subtitles(video, srt, output, subtitle_font=subtitle_font, subtitle_size=subtitle_size)
+              "summary": {"line_count": len(cues), "draft": draft, **cached["alignment"]}, "lines": cues,
+              "timeline_warnings": timeline_warnings(aligned),
+              "reading_limits": {"characters_per_second": 13 if compact else 20,
+                                 "line_chars": 28 if compact else 42}}
+    atomic_json(delivery.report, report)
+    if not cues:
+        raise ValueError(f"未识别到有效语音，详情见 {delivery.report}")
+    helpers.generate_srt(aligned, delivery.srt, bom=True)
+    artifacts = ("srt", "report")
+    if not no_burn and not draft:
+        helpers._step(5, 5, "导出视频", stage_id="burn")
+        helpers.burn_subtitles(video, delivery.srt, delivery.video, subtitle_font=subtitle_font, subtitle_size=subtitle_size)
+        artifacts += ("video",)
+    stage("commit", "提交导出文件")
+    outputs = delivery.publish_draft() if draft else delivery.commit(artifacts=artifacts)
+    status = "draft" if draft else "success"
     print(f"    完成：{len(cues)} 条字幕", flush=True)
-    return report
+    return delivery.make_result(status, outputs, "部分语音缺少可用时间，已保存草稿" if draft else None), report
 
 
-def process_batch(video_dir: Path, output_dir: Path | None, **kwargs):
-    video_dir = Path(video_dir)
-    output_dir = Path(output_dir) if output_dir else video_dir / "output"
-    extensions = {".mp4", ".mkv", ".avi", ".mov", ".flv", ".webm", ".m4v"}
-    videos = sorted(p for p in video_dir.iterdir() if p.is_file() and p.suffix.lower() in extensions)
-    if not videos:
-        raise ValueError("目录中没有视频文件")
-    failures = []
-    for video in videos:
-        try:
-            process_video(video, output_dir / f"{video.stem}_subtitled{video.suffix}", **kwargs)
-        except Exception as error:
-            failures.append(video.name)
-            print(f"    错误：{video.name}: {error}", flush=True)
-    if failures:
-        raise RuntimeError(f"批量处理失败 {len(failures)}/{len(videos)} 个：{', '.join(failures)}")
+def process_batch(video_dir: Path, output_dir: Path | None, *, cancel_file=None, retry_results=None, **kwargs):
+    plans = batch_plans(video_dir, output_dir, no_burn=kwargs.get("no_burn", False))
+    entries = [(video, plan, None, None) for video, plan in plans]
+    return run_batch(entries, lambda video, plan, _extra: process_video(video, plan.video, return_result=True, **kwargs),
+                     cancel_file=cancel_file, retry_results=retry_results)

@@ -135,9 +135,9 @@ class SpeechGuiTests(unittest.TestCase):
 
     def test_recommended_lyric_alignment_is_first_with_short_description(self):
         self.assertEqual(self.window.model_combo.itemData(0), gui.LYRIC_MODEL)
-        self.assertEqual(self.window.model_combo.itemText(0), "歌词声学对齐（推荐）")
+        self.assertEqual(self.window.model_combo.itemText(0), "MMS + TIFA 声学对齐（推荐）")
         self.assertEqual(self.window.model_combo.currentData(), gui.LYRIC_MODEL)
-        self.assertEqual(self.window.model_description.text(), "MMS+TIFA路线：轻量准确，推荐使用。")
+        self.assertTrue(self.window.model_description.isHidden())
         self.window.task_combo.setCurrentIndex(1)
         self.assertEqual(self.window.model_combo.currentData(), "large-v3")
 
@@ -187,7 +187,11 @@ class SpeechGuiTests(unittest.TestCase):
         self.window.task_combo.setCurrentIndex(1)
         self.window.show()
         self.app.processEvents()
-        controls = (self.window.no_vad_cb, self.window.no_burn_cb, self.window.refresh_cb)
+        self.assertTrue(self.window.no_burn_cb.isVisible())
+        self.assertTrue(self.window.option_checks.isHidden())
+        self.window.advanced.click()
+        self.assertTrue(self.window.option_checks.isVisible())
+        controls = (self.window.no_vad_cb, self.window.refresh_cb)
         self.assertTrue(all(control.parentWidget() is self.window.option_checks for control in controls))
         self.assertEqual(len({control.y() for control in controls}), 1)
         self.assertNotIn("首次", self.window.model_description.text())

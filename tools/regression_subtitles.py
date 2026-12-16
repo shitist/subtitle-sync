@@ -1,4 +1,4 @@
-"""比较生成 SRT 与标准 SRT：每条起止误差均不超过一秒才通过。"""
+"""版本差异检查。旧 SRT 只能衡量变化，人工核验区间请使用 evaluate_review.py。"""
 from __future__ import annotations
 
 import argparse
@@ -22,12 +22,15 @@ def evaluate(actual: list[dict], reference: list[dict]) -> dict:
             "line": index, "text": target["text"],
             "reference": [target["start"], target["end"]], "actual": [cue["start"], cue["end"]],
             "start_error_ms": start_error, "end_error_ms": end_error,
-            "pass": maximum <= 1000, "maximum_error_ms": maximum,
+            "pass": maximum <= 1000 and ("text" not in cue or cue["text"] == target["text"]),
+            "text_matches": cue.get("text") == target.get("text"), "maximum_error_ms": maximum,
         })
     errors = [abs(row[key]) for row in rows for key in ("start_error_ms", "end_error_ms")]
     return {
+        "comparison": "version_difference", "accuracy_verified": False,
         "initial_pass": all(row["pass"] for row in rows), "cues": len(rows),
-        "within_one_second": sum(row["pass"] for row in rows),
+        "text_mismatches": [row["line"] for row in rows if not row["text_matches"]],
+        "within_one_second": sum(row["maximum_error_ms"] <= 1000 for row in rows),
         "within_half_second": sum(row["maximum_error_ms"] <= 500 for row in rows),
         "boundary_mae_seconds": sum(errors) / len(errors) / 1000,
         "boundary_max_seconds": max(errors) / 1000,

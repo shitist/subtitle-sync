@@ -101,7 +101,7 @@ class PronunciationRecoveryTests(unittest.TestCase):
 
 class PartialWorkflowTests(unittest.TestCase):
     def test_unresolved_line_is_reported_while_other_chinese_cues_are_written(self):
-        with tempfile.TemporaryDirectory() as folder:
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, SUBTITLE_WORK_CACHE=folder):
             root = Path(folder)
             video, lyrics, output = root / "song.mp4", root / "lyrics.txt", root / "out.mp4"
             video.touch()
@@ -110,15 +110,17 @@ class PartialWorkflowTests(unittest.TestCase):
                     LineSpan(1, None, None, "unresolved", flags=["g2p_unresolved"]),
                     LineSpan(2, 5, 6, "coarse_only")]
             result = {"profile": PROFILE, "duration": 10, "lines": [row.record() for row in rows]}
-            with patch.object(backend, "check_runtime"), patch.object(workflow, "extract_timeline_audio"), \
+            with patch.object(backend, "check_runtime"), patch.object(workflow, "extract_timeline_audio",
+                    side_effect=lambda video, wav, helpers: wav.write_bytes(b"test" * 20)), \
                  patch.object(backend, "align_audio", return_value=result):
-                workflow.process_known_lyrics(video, lyrics, output, audio_source="original", no_burn=True,
+                item = workflow.process_known_lyrics(video, lyrics, output, audio_source="original", no_burn=True,
                                               refresh=True, helpers=sync)
-            srt = output.with_suffix(".srt").read_text(encoding="utf-8")
+            self.assertEqual(item.status, "draft")
+            srt = Path(item.outputs["srt"]).read_text(encoding="utf-8")
             self.assertIn("甲", srt)
             self.assertIn("丙", srt)
             self.assertNotIn("乙", srt)
-            report = json.loads(output.with_suffix(".alignment.json").read_text(encoding="utf-8"))
+            report = json.loads(Path(item.outputs["report"]).read_text(encoding="utf-8"))
             self.assertEqual(report["summary"]["unresolved_lines"], [2])
             self.assertEqual([row["text"] for row in report["subtitles"]], ["甲", "乙", "丙"])
             self.assertTrue(workflow.valid_result(result, 3))

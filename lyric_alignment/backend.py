@@ -1,23 +1,33 @@
 """FP32 MMS frame alignment followed by context-limited TIFA phoneme alignment."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import gc
+import json
 import math
 from pathlib import Path
 import re
 import sys
+from threading import get_ident
 from time import perf_counter
 import unicodedata
 
 import numpy as np
 
-from . import PROFILE, COARSE_PROFILE
+from . import PROFILE, COARSE_PROFILE, EXPERIMENT_PROFILE
 from .core import (
     LineSpan, aggregate_phones, coarse_lines, decode_frames, make_targets,
     line_bounds, merge_refinement, merge_verified_onsets, normalize_roman, plan_windows, stretched_lines,
 )
-from .resources import MMS_REPO, MMS_REVISION, TIFA_COMMIT, prepare_mms, prepare_tifa, prepare_unidic
+from .endpoint_search import (
+    VocalEvidence, edge_observation, edge_word_evidence, endpoint_windows, merge_acoustic_edges, needs_endpoint_check,
+)
+from .inference_cache import cached_mms_frames, cached_window, window_identity
+from .resources import (MMS_REPO, MMS_REVISION, TIFA_COMMIT, TIFA_MODEL_SHA256, TIFA_SOURCE_SHA256,
+                        UNIDIC_VERSION, prepare_mms, prepare_tifa, prepare_unidic, sha256)
 from .onset_levels import frame_levels, merge_level_onsets
+from .overlap_onsets import check_opening_word, clipped_opening
 
 
 def check_runtime() -> None:
@@ -77,6 +87,66 @@ def _pipeline(config, model_dir):
         preprocessors=[build_preprocessor_from_config(item, root_path=model_dir) for item in options.preprocessors],
         converters=[build_converter_from_config(item, root_path=model_dir) for item in options.converters],
     )
+
+
+def _prepare_pronunciation_resources():
+    source, model_dir = prepare_tifa()
+    _, config = _load_tifa_config(source, model_dir)
+    return source, model_dir, _pipeline(config, model_dir)
+
+
+class _BatchModels:
+    def __init__(self, reuse_tifa):
+        self.reuse_tifa = reuse_tifa
+        self.owner = get_ident()
+        self.open = True
+        self.resources = None
+        self.refiner = None
+
+    def prepare_pronunciations(self):
+        from .kanjidic2 import KanjiFallbackConverter, KanjiFallbackPipeline
+
+        if self.resources is None:
+            self.resources = _prepare_pronunciation_resources()
+        pipeline = self.resources[2]
+        if isinstance(pipeline, KanjiFallbackPipeline):
+            for converter in pipeline._converters:
+                if isinstance(converter, KanjiFallbackConverter):
+                    converter.fallback_words.clear()
+        return self.resources
+
+    def load_refiner(self, source, model_dir):
+        if not self.reuse_tifa:
+            return _load_tifa(source, model_dir)
+        if self.refiner is None:
+            self.refiner = _load_tifa(source, model_dir)
+        return self.refiner
+
+    def release_refiner(self):
+        if self.refiner is not None:
+            self.refiner = None
+            gc.collect()
+
+
+_batch_models = ContextVar("lyric_alignment_batch_models", default=None)
+
+
+@contextmanager
+def batch_session(*, reuse_tifa=True):
+    """Reuse pronunciation resources in a synchronous batch. Evict TIFA for cold MMS."""
+    current = _batch_models.get()
+    if current is not None and current.open and current.owner == get_ident():
+        yield
+        return
+    models = _BatchModels(reuse_tifa)
+    token = _batch_models.set(models)
+    try:
+        yield
+    finally:
+        _batch_models.reset(token)
+        models.open = False
+        models.resources = None
+        models.release_refiner()
 
 
 def roman_units(word) -> list[str]:
@@ -275,7 +345,8 @@ def _mms_probabilities(audio: np.ndarray, model_path: Path, progress):
     return values, times, frame_step
 
 
-def _refine_window(backend, vocabulary, audio, words_by_line, window, coarse, *, ownership_bounds=None):
+def _refine_window(backend, vocabulary, audio, words_by_line, window, coarse, *, ownership_bounds=None,
+                   overlap_checks=None):
     import torch
     from lib.g2p_encoding import encode_paths
     from lib.path_traversal import materialize_paths
@@ -301,13 +372,23 @@ def _refine_window(backend, vocabulary, audio, words_by_line, window, coarse, *,
         for token_index, owner in enumerate(owners[0].tolist()):
             if not owner:
                 continue
-            low, high = (ownership_bounds if ownership_bounds is not None else
-                         line_bounds(coarse, word_lines[owner - 1], len(audio) / backend.sample_rate))
+            line_id = word_lines[owner - 1]
+            bounds = line_bounds(coarse, line_id, len(audio) / backend.sample_rate)
+            if isinstance(ownership_bounds, dict):
+                bounds = ownership_bounds.get(line_id, bounds)
+            elif ownership_bounds is not None:
+                bounds = ownership_bounds
+            low, high = bounds
             outside = (times < low - backend.timestep) | (times >= high + backend.timestep)
             constrained[0, outside, token_index] = -10000.0
         bounded = decode_alignment_flat(constrained, spec.mask.sum(-1), (tokens != 0).sum(-1), groups=groups, skip_penalty=0.5)
     spans = bounded[0].cpu().numpy()
     similarity = aligned.similarity[0].cpu().numpy()
+    background = np.median(similarity[:int(spec.mask.sum())], axis=0)
+    if overlap_checks is not None:
+        _check_overlapping_openings(overlap_checks, window, coarse, words, word_lines, owners[0].tolist(),
+                                    groups[0], spans, similarity, left / backend.sample_rate,
+                                    backend.timestep, decode_alignment_flat)
     selected_phones = [phoneme for candidates, choice in zip(lexicon, scored.choices[0].tolist())
                        if choice > 0 for phoneme in candidates[choice - 1]["phonemes"]]
     phone_records = []
@@ -318,16 +399,62 @@ def _refine_window(backend, vocabulary, audio, words_by_line, window, coarse, *,
         line_id = word_lines[owner - 1]
         a, b = spans[token_index]
         by_line.setdefault(line_id, []).append((float(a * backend.timestep), float(b * backend.timestep)))
-        if b > a:
-            scores.setdefault(line_id, []).append(float(similarity[a:b, token_index].mean()))
+        score = float(similarity[a:b, token_index].mean()) if b > a else None
+        if score is not None:
+            scores.setdefault(line_id, []).append(score)
         phone_records.append({
             "line_id": line_id, "word": words[owner - 1].text, "phone": selected_phones[token_index],
             "start": left / backend.sample_rate + float(a * backend.timestep),
             "end": left / backend.sample_rate + float(b * backend.timestep),
+            "score": score, "margin": None if score is None else score - float(background[token_index]),
         })
     return ([aggregate_phones(line_id, by_line.get(line_id, []), scores.get(line_id, []),
                               left / backend.sample_rate, actual_duration) for line_id in window.keep_ids],
             phone_records, float(aligned.agreement[0]))
+
+
+def _check_overlapping_openings(checks, window, coarse, words, word_lines, owners, groups, spans,
+                                similarity, offset, step, decode):
+    import torch
+
+    owner_tokens = {}
+    for token, owner in enumerate(owners):
+        if owner:
+            owner_tokens.setdefault(owner, []).append(token)
+    first_owners = {}
+    for owner, line_id in enumerate(word_lines, 1):
+        first_owners.setdefault(line_id, owner)
+    for line_id in window.keep_ids:
+        if not line_id or "g2p_missing_start" in coarse[line_id].flags:
+            continue
+        boundary = coarse[line_id - 1].end
+        if boundary is None:
+            continue
+        first = first_owners.get(line_id)
+        if first is None or first >= len(word_lines) or word_lines[first] != line_id:
+            continue
+        opening, following = owner_tokens.get(first), owner_tokens.get(first + 1)
+        if not opening or not following or not clipped_opening(spans[opening]):
+            continue
+        anchor = spans[following[0]]
+        if anchor[1] <= anchor[0]:
+            continue
+
+        def decode_word(scores):
+            return decode(torch.from_numpy(np.ascontiguousarray(scores)).unsqueeze(0),
+                          torch.tensor([len(scores)]), torch.tensor([len(opening)]),
+                          groups=groups[opening].cpu().unsqueeze(0), skip_penalty=0.5)[0].numpy()
+
+        check = check_opening_word(similarity[:, opening], spans[opening], round((boundary - offset) / step),
+                                   int(anchor[0]), step, decode_word)
+        if check is not None:
+            start_frame = check["earlier_word"]["start_frame"]
+            for key in ("bounded_word", "earlier_word"):
+                for edge in ("start", "end"):
+                    frame = check[key][f"{edge}_frame"]
+                    check[key][edge] = None if frame is None else offset + frame * step
+            checks.append({**check, "line_id": line_id, "word": words[first - 1].text, "boundary": boundary,
+                           "candidate_start": None if start_frame is None else offset + start_frame * step})
 
 
 def _reading_likelihood(values, roman_lines, vocab):
@@ -407,19 +534,51 @@ def _select_acoustic_readings(values, times, vocab, words_by_line, coarse, progr
     return records
 
 
+def _pronunciation_preview(source_lines, roman_lines, words_by_line, issues):
+    from g2pflow import G2PWord
+
+    skipped = {issue["line_id"]: issue["unconverted_tokens"] for issue in issues}
+    return [{"line_id": line_id, "source": text, "roman": roman, "unconverted_tokens": skipped.get(line_id, []),
+             "words": [{"text": word.text, "language": str(word.language) if word.language is not None else None,
+                        "reading_paths": [[[{'script': group.script, 'phonemes': list(group.phonemes)}
+                                            for group in path] for path in reading.paths] for reading in word.readings]}
+                       for word in words if isinstance(word, G2PWord)]}
+            for line_id, (text, roman, words) in enumerate(zip(source_lines, roman_lines, words_by_line, strict=True))]
+
+
+def _file_signature(path):
+    state = path.stat()
+    return state.st_size, state.st_mtime_ns, state.st_ctime_ns, state.st_ino
+
+
 def align_audio(audio_path: Path, source_lines: list[str], progress=None, *, coarse_cache=None, checkpoint=None,
-                frame_checkpoint=None) -> dict:
-    """Only source lyrics and audio enter inference; Chinese/reference SRT never do."""
+                frame_checkpoint=None, cache_dir: Path | None = None, experimental: bool = False,
+                refresh: bool = False, recompute: tuple[int, int] | None = None) -> dict:
+    """Align source lyrics to audio. Experimental mode adds review data to the same cues."""
     import torch
     from importlib.metadata import version
     if progress is None:
         progress = lambda phase, current, total: print(f"歌词对齐进度: {phase} {current}/{total}", flush=True)
+    if recompute is not None and (len(recompute) != 2 or any(type(index) is not int for index in recompute)
+                                  or not 0 <= recompute[0] <= recompute[1] < len(source_lines)):
+        raise ValueError("局部重算的原词行号范围无效")
+    audio_path = Path(audio_path)
+    signature = _file_signature(audio_path) if cache_dir is not None or audio_path.is_file() else None
+    audio_digest = sha256(audio_path) if signature is not None else None
+
+    def ensure_unchanged_audio():
+        if signature is not None and signature != _file_signature(audio_path):
+            raise RuntimeError(f"对齐期间音频文件已更改：{audio_path}")
+
+    ensure_unchanged_audio()
     check_runtime()
     torch.set_num_threads(min(6, torch.get_num_threads()))
-    print("    正在加载歌词对齐模型（FP32）", flush=True)
-    source, model_dir = prepare_tifa()
-    _, config = _load_tifa_config(source, model_dir)
-    pipeline = _pipeline(config, model_dir)
+    print("    准备歌词对齐（FP32）", flush=True)
+    batch = _batch_models.get()
+    if batch is not None and (not batch.open or batch.owner != get_ident()):
+        batch = None
+    source, model_dir, pipeline = (batch.prepare_pronunciations() if batch is not None else
+                                   _prepare_pronunciation_resources())
     pronunciation_issues = []
     words_by_line, roman_lines = prepare_pronunciations(pipeline, source_lines, issues=pronunciation_issues)
     from .kanjidic2 import KanjiWord
@@ -431,16 +590,29 @@ def align_audio(audio_path: Path, source_lines: list[str], progress=None, *, coa
     kanji_readings = [{"line_id": line_id, "word_index": index, "text": word.text,
                        "roman": _roman_word(word), "method": "kanjidic2"}
                       for line_id, index, word in kanji_words if len(word.readings) == 1]
-    if has_numbers or has_ambiguous_kanji:
+    if has_numbers or has_ambiguous_kanji or refresh:
+        coarse_cache = None
+    elif coarse_cache is not None and audio_digest is not None and (
+            coarse_cache.get("audio_sha256") != audio_digest or coarse_cache.get("coarse_profile") != COARSE_PROFILE
+            or coarse_cache.get("models", {}).get("coarse_revision") != MMS_REVISION):
         coarse_cache = None
     audio16 = read_audio(audio_path, 16000)
+    ensure_unchanged_audio()
     duration = len(audio16) / 16000
+    stats = {"mms_frames": "bypassed", "tifa_windows": {"hits": 0, "misses": 0, "errors": 0},
+             "endpoint_windows": {"hits": 0, "misses": 0, "errors": 0}}
+    run_info = {"profile": PROFILE, "coarse_profile": COARSE_PROFILE, "precision": "float32", "duration": duration,
+                "audio_sha256": audio_digest, "experimental": experimental,
+                "experiment_profile": EXPERIMENT_PROFILE if experimental else None,
+                "recompute_range": list(recompute) if recompute is not None else None, "cache_stats": stats}
     if not any(roman_lines):
         lines = [LineSpan(index, None, None, "unresolved", flags=["g2p_unresolved"])
                  for index in range(len(source_lines))]
-        return {"profile": PROFILE, "duration": duration, "romanized_lines": roman_lines,
-                "pronunciation_issues": pronunciation_issues, "lines": [line.record() for line in lines]}
-    mms_path = prepare_mms()
+        return {**run_info, "romanized_lines": roman_lines, "pronunciation_issues": pronunciation_issues,
+                "pronunciation_preview": _pronunciation_preview(source_lines, roman_lines, words_by_line, pronunciation_issues),
+                "lines": [line.record() for line in lines], "endpoint_checks": [], "repeat_checks": [], "windows": []}
+    runtime = {name: version(name) for name in ("torch", "transformers", "g2pflow", "numpy", "numba", "librosa",
+                                                "soundfile", "scipy", "soxr", "pydantic", "omegaconf", "einops")}
     coarse = None
     onset_data = None
     level_data = None
@@ -456,12 +628,69 @@ def align_audio(audio_path: Path, source_lines: list[str], progress=None, *, coa
                 print("    复用整曲声学定位缓存", flush=True)
         except (TypeError, KeyError):
             pass
-    if coarse is None:
-        values, times, frame_step = _mms_probabilities(audio16, mms_path, progress)
+    def load_acoustic_frames():
+        def compute_frames():
+            if batch is not None:
+                batch.release_refiner()
+            mms_path = prepare_mms()
+            frames = _mms_probabilities(audio16, mms_path, progress)
+            vocab = json.loads((mms_path / "vocab.json").read_text(encoding="utf-8"))
+            return *frames, vocab
+
+        if cache_dir is None:
+            values, times, frame_step, vocab = compute_frames()
+            stats["mms_frames"] = "uncached"
+        else:
+            mms_runtime = {name: runtime[name] for name in ("torch", "transformers", "numpy", "librosa", "soundfile", "scipy", "soxr")}
+            mms_identity = {"audio": audio_digest, "repo": MMS_REPO, "model": MMS_REVISION,
+                            "samples": len(audio16), "runtime": mms_runtime}
+            values, times, frame_step, vocab, stats["mms_frames"] = cached_mms_frames(
+                Path(cache_dir) / "mms", mms_identity, compute_frames, refresh=refresh)
+            if stats["mms_frames"] == "hit":
+                progress("复用 MMS 帧缓存", 1, 1)
         if frame_checkpoint:
             frame_checkpoint(values, times, frame_step)
-        import json
-        vocab = json.loads((mms_path / "vocab.json").read_text(encoding="utf-8"))
+        return values, times, frame_step, vocab
+
+    values, times, frame_step, vocab = load_acoustic_frames()
+    evidence = VocalEvidence(values, times, frame_step, vocab)
+    refiner, vocabulary, refiner_audio = None, None, None
+
+    def run_window(window, *, ownership=None, review=False):
+        counters = stats["endpoint_windows" if review else "tifa_windows"]
+
+        def calculate():
+            nonlocal refiner, vocabulary, refiner_audio
+            if refiner is None:
+                model, phones_vocabulary, _ = (batch.load_refiner(source, model_dir) if batch is not None else
+                                               _load_tifa(source, model_dir))
+                waveform = read_audio(audio_path, model.sample_rate)
+                ensure_unchanged_audio()
+                refiner, vocabulary, refiner_audio = model, phones_vocabulary, waveform
+            checks = []
+            kwargs = {"ownership_bounds": ownership} if ownership is not None else {}
+            rows, phones, agreement = _refine_window(refiner, vocabulary, refiner_audio, words_by_line, window, coarse,
+                                                     overlap_checks=None if review else checks, **kwargs)
+            return rows, phones, agreement, checks
+
+        try:
+            if cache_dir is None:
+                result, hit = calculate(), False
+            else:
+                identity = window_identity(audio_digest, runtime, [TIFA_COMMIT, TIFA_SOURCE_SHA256, TIFA_MODEL_SHA256],
+                                           window, words_by_line, coarse, duration, ownership=ownership,
+                                           check_overlap=not review)
+                forced = recompute is not None and any(recompute[0] <= line_id <= recompute[1]
+                                                        for line_id in window.context_ids)
+                result, hit = cached_window(Path(cache_dir) / "tifa", identity, calculate, refresh=refresh or forced)
+        except (ValueError, RuntimeError):
+            counters["errors"] += 1
+            raise
+        counters["hits" if hit else "misses"] += 1
+        return result
+
+    path_checks = coarse_cache.get("path_checks", []) if coarse is not None else []
+    if coarse is None:
         targets, owners = make_targets(roman_lines, vocab, allow_empty=True)
         path = decode_frames(values, targets, vocab["[PAD]"])
         coarse = coarse_lines(path, owners, values, targets, times, frame_step, len(source_lines))
@@ -476,6 +705,9 @@ def align_audio(audio_path: Path, source_lines: list[str], progress=None, *, coa
             targets, owners = make_targets(roman_lines, vocab, allow_empty=True)
             path = decode_frames(values, targets, vocab["[PAD]"])
             coarse = coarse_lines(path, owners, values, targets, times, frame_step, len(source_lines))
+        from .path_search import select_paths
+        path_checks = select_paths(coarse, path, targets, owners, evidence,
+                                   duration, run_window)
         if stretched_lines(coarse):
             missing_onsets = {item["line_id"] for item in pronunciation_issues if item["missing_start"]}
             first_word_units = [roman_units(words[0]) if words and i not in missing_onsets else ()
@@ -489,11 +721,12 @@ def align_audio(audio_path: Path, source_lines: list[str], progress=None, *, coa
         del values, path
     _mark_pronunciation_issues(coarse, pronunciation_issues)
     base_result = {
-        "profile": PROFILE, "coarse_profile": COARSE_PROFILE, "precision": "float32", "duration": duration,
-        "runtime": {name: version(name) for name in ("torch", "transformers", "g2pflow", "numpy", "numba")},
-        "models": {"coarse": MMS_REPO, "coarse_revision": MMS_REVISION, "refiner": "TIFA-1.0", "tifa_code": TIFA_COMMIT},
-        "romanized_lines": roman_lines, "coarse": [item.record() for item in coarse],
+        **run_info, "runtime": runtime,
+        "models": {"coarse": MMS_REPO, "coarse_revision": MMS_REVISION, "refiner": "TIFA-1.0", "tifa_code": TIFA_COMMIT,
+                   "tifa_model_sha256": TIFA_MODEL_SHA256, "unidic": UNIDIC_VERSION},
+        "path_checks": path_checks, "romanized_lines": roman_lines, "coarse": [item.record() for item in coarse],
         "pronunciation_issues": pronunciation_issues,
+        "pronunciation_preview": _pronunciation_preview(source_lines, roman_lines, words_by_line, pronunciation_issues),
         "number_readings": number_readings,
         "kanji_readings": sorted(kanji_readings, key=lambda item: (item["line_id"], item["word_index"])),
     }
@@ -502,22 +735,22 @@ def align_audio(audio_path: Path, source_lines: list[str], progress=None, *, coa
     windows = plan_windows(coarse, duration)
     del audio16
     gc.collect()
-    backend, vocabulary, _ = _load_tifa(source, model_dir)
-    audio48 = read_audio(audio_path, backend.sample_rate)
     refined = []
     window_records = []
     tifa_starts = {}
+    overlap_checks = []
+    owned_phones = {}
     for index, window in enumerate(windows):
         try:
-            rows, phones, agreement = _refine_window(backend, vocabulary, audio48, words_by_line, window, coarse)
+            rows, phones, agreement, checks = run_window(window)
             refined.extend(rows)
+            overlap_checks.extend(checks)
+            for phone in phones:
+                if phone["line_id"] in window.keep_ids:
+                    owned_phones.setdefault(phone["line_id"], []).append(phone)
             if onset_data is not None:
-                first_phone = {}
-                for phone in phones:
-                    if phone["line_id"] in window.keep_ids:
-                        first_phone.setdefault(phone["line_id"], phone)
                 for row in rows:
-                    phone = first_phone.get(row.line_id)
+                    phone = next(iter(owned_phones.get(row.line_id, ())), None)
                     if row.start is not None:
                         tifa_starts[row.line_id] = row.start
                     elif phone is not None and phone["start"] < phone["end"]:
@@ -529,19 +762,53 @@ def align_audio(audio_path: Path, source_lines: list[str], progress=None, *, coa
             window_records.append({"start": window.start, "end": window.end, "lines": list(window.keep_ids), "error": str(error)})
             print(f"    精对齐窗口 {index + 1} 失败: {error}", flush=True)
         progress("逐句精对齐", index + 1, len(windows))
-    result = merge_refinement(coarse, refined, duration)
-    onset_checks, onset_repairs = (merge_verified_onsets(result, coarse, tifa_starts, *onset_data)
+    preferred = merge_refinement(coarse, refined, duration) if onset_data is not None else None
+    onset_checks, onset_repairs = (merge_verified_onsets(preferred, coarse, tifa_starts, *onset_data)
                                   if onset_data is not None else ([], []))
     then = perf_counter()
-    level_checks, level_repairs = (merge_level_onsets(result, coarse, tifa_starts, *level_data)
+    level_checks, level_repairs = (merge_level_onsets(preferred, coarse, tifa_starts, *level_data)
                                   if level_data is not None else ([], []))
     level_seconds += perf_counter() - then
+    overlap_candidates = [{"line_id": check["line_id"], "word": check["word"], "start": check["candidate_start"],
+                           "previous_end": check["boundary"], "applied": False}
+                          for check in overlap_checks if check["reason"] == "supported"]
+    refined_by_id = {row.line_id: row for row in refined}
+    context_attempts = {}
+    review_ids = [row.line_id for row in coarse if needs_endpoint_check(refined_by_id.get(row.line_id),
+                                                                        owned_phones.get(row.line_id), row)]
+    for position, line_id in enumerate(review_ids):
+        attempts = context_attempts[line_id] = []
+        for mode, window, ownership in endpoint_windows(coarse, line_id, duration):
+            record = {"mode": mode, "start_time": window.start, "end_time": window.end,
+                      "context_ids": list(window.context_ids), "ownership": list(ownership[line_id])}
+            try:
+                rows, phones, agreement, _ = run_window(window, ownership=ownership, review=True)
+                line_phones = [phone for phone in phones if phone["line_id"] == line_id]
+                record.update(coverage=rows[0].coverage, agreement=agreement)
+                for side in ("start", "end"):
+                    record[side] = edge_observation(line_phones, side)
+                    record[f"{side}_word"] = edge_word_evidence(line_phones, side)
+            except (ValueError, RuntimeError) as error:
+                record["error"] = str(error)
+            attempts.append(record)
+        progress("复查歌词句首与句尾", position + 1, len(review_ids))
+    result, endpoint_checks = merge_acoustic_edges(coarse, refined, owned_phones, roman_lines, duration,
+                                                   evidence, context_attempts, preferred=preferred,
+                                                   overlap_candidates=overlap_checks)
     _mark_pronunciation_issues(result, pronunciation_issues)
+    from .phrase_search import repeat_regions, review_repeated_phrases
+    repeat_regions_found = repeat_regions(roman_lines)
+    repeat_checks = review_repeated_phrases(roman_lines, coarse, duration, evidence) if experimental else []
+    ensure_unchanged_audio()
     return {
         **base_result,
         "mms_onset_checks": onset_checks, "mms_onset_repairs": onset_repairs,
         "level_onset_checks": level_checks, "level_onset_repairs": level_repairs,
         "level_onset_seconds": round(level_seconds, 3),
+        "overlap_onset_checks": overlap_checks,
+        "overlap_onset_repairs": [], "overlap_onset_candidates": overlap_candidates,
+        "endpoint_checks": endpoint_checks, "repeat_checks": repeat_checks,
+        "repeat_line_ids": [index for start, end in repeat_regions_found for index in range(start, end + 1)],
         "refinement": [item.record() for item in refined],
         "lines": [item.record() for item in result], "windows": window_records,
     }

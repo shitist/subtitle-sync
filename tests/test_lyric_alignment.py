@@ -271,15 +271,23 @@ class WorkflowTests(unittest.TestCase):
             events.append("readings")
             return [[Mock()]], ["ma"]
         with ExitStack() as stack:
+            mms_folder = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            (mms_folder / "vocab.json").write_text('{"[PAD]": 0, "|": 1, "m": 2, "a": 3}', encoding="utf-8")
             for name in ("check_runtime", "prepare_tifa", "prepare_mms", "_pipeline"):
                 stack.enter_context(patch.object(acoustic, name))
             acoustic.prepare_tifa.return_value = (Path("source"), Path("model"))
+            acoustic.prepare_mms.return_value = mms_folder
+            stack.enter_context(patch.object(acoustic, "_mms_probabilities", return_value=(
+                np.zeros((500, 4), np.float32), np.arange(500) * .02, .02)))
             stack.enter_context(patch.object(acoustic, "_load_tifa_config", return_value=({}, Mock())))
             load = stack.enter_context(patch.object(acoustic, "_load_tifa", side_effect=weights))
             stack.enter_context(patch.object(acoustic, "prepare_pronunciations", side_effect=readings))
             stack.enter_context(patch.object(acoustic, "read_audio", side_effect=[np.zeros(160000), np.zeros(480000)]))
             stack.enter_context(patch.object(acoustic, "_refine_window", return_value=(
-                [LineSpan(0, 1.1, 1.9, "refined")], [], .9)))
+                [LineSpan(0, 1.1, 1.9, "refined", 1.)],
+                [{"line_id": 0, "word": "ま", "phone": phone, "start": start,
+                  "end": end, "score": .55, "margin": .30}
+                 for phone, start, end in (("ja/m", 1.1, 1.28), ("ja/a", 1.28, 1.9))], .9)))
             stack.enter_context(patch("importlib.metadata.version", return_value="test"))
             result = acoustic.align_audio(Path("audio.wav"), ["原詞"], progress=lambda *args: None,
                 coarse_cache={"romanized_lines": ["ma"], "duration": 10,
@@ -329,7 +337,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertIsNone(load_coarse_cache(path, {**expected, "source_sha256": "source-b"}))
             self.assertIsNone(load_coarse_cache(path, {**expected, "video": {"size": 2}}))
 
-    def test_old_numeric_evidence_replays_exactly_current_assembly_policy(self):
+    def test_legacy_whole_line_results_cannot_skip_endpoint_decisions(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "alignment.json"
             old_profile = "ja-mms-frame-tifa-local24-bounded-fp32-v4"
@@ -339,17 +347,17 @@ class WorkflowTests(unittest.TestCase):
             path.write_text(json.dumps({"metadata": {"profile": old_profile, "video": "same"},
                                         "acoustic_alignment": result}), encoding="utf-8")
             replay = load_cache(path, {"profile": PROFILE, "video": "same"}, 1)
-            self.assertEqual(replay["lines"][0]["end"], 4)
-            self.assertEqual(replay["assembly_replay_from"], old_profile)
+            self.assertIsNone(replay)
             self.assertIsNone(load_cache(path, {"profile": PROFILE, "video": "different"}, 1))
 
-    def test_old_cache_retries_for_stretched_spans(self):
+    def test_pre_background_cache_never_skips_new_path_search(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "alignment.json"
             old_profiles = ("ja-mms-frame-tifa-local24-bounded-fp32-v4", "ja-mms-frame-tifa-local24-consensus-fp32-v5",
-                            "ja-mms-frame-tifa-local24-single40-consensus-fp32-v6")
+                            "ja-mms-frame-tifa-local24-single40-consensus-fp32-v6",
+                            "ja-mms-tifa-local24-single40-kanjidic2-fp32-v14")
             for old_profile in old_profiles:
-                for end, reusable in [(8, True), (14, False), (34, False), (48, False)]:
+                for end in (8, 14, 34, 48):
                     with self.subTest(profile=old_profile, end=end):
                         row = LineSpan(0, 6, end, "coarse_only").record()
                         from lyric_alignment import LEGACY_COARSE_PROFILE
@@ -360,9 +368,9 @@ class WorkflowTests(unittest.TestCase):
                         path.write_text(json.dumps({"metadata": {"profile": old_profile, "video": "same"},
                                                     "acoustic_alignment": result}), encoding="utf-8")
                         cached = load_cache(path, {"profile": PROFILE, "video": "same"}, 1)
-                        self.assertEqual(cached is not None, reusable)
+                        self.assertIsNone(cached)
                         coarse = load_coarse_cache(path, {"profile": PROFILE, "video": "same"})
-                        self.assertEqual(coarse is not None, reusable)
+                        self.assertIsNone(coarse)
 
     def test_same_profile_cache_needs_trace_for_stretched_lines(self):
         from lyric_alignment import COARSE_PROFILE
@@ -408,8 +416,8 @@ class WorkflowTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 safe_extract(archive, Path(temp) / "unpacked")
 
-    def test_full_workflow_writes_chinese_and_only_one_json_then_reuses_cache(self):
-        with tempfile.TemporaryDirectory() as temp:
+    def test_full_workflow_writes_chinese_and_manifest_then_reuses_cache(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", SUBTITLE_WORK_CACHE=temp):
             root = Path(temp)
             video, lyrics = root / "video.mp4", root / "lyrics.txt"
             video.write_bytes(b"test-video")
@@ -417,15 +425,18 @@ class WorkflowTests(unittest.TestCase):
             output = root / "out.mp4"
             result = self._result()
             with patch("lyric_alignment.backend.check_runtime"), patch("lyric_alignment.backend.align_audio", return_value=result) as align:
-                with patch("lyric_alignment.workflow.extract_timeline_audio") as extract:
+                with patch("lyric_alignment.workflow.extract_timeline_audio",
+                           side_effect=lambda video, wav, helpers: wav.write_bytes(b"test" * 20)) as extract:
                     sync.process_single(video, lyrics, output, model_name=LYRIC_MODEL, audio_source="original", no_burn=True)
                     lyrics.write_text("原詞|中文（修改翻译）", encoding="utf-8")
                     sync.process_single(video, lyrics, output, model_name=LYRIC_MODEL, audio_source="original", no_burn=True)
             self.assertEqual(align.call_count, 1)
             self.assertEqual(extract.call_count, 1)
-            self.assertEqual([p.name for p in root.glob("*.json")], ["out.alignment.json"])
+            self.assertEqual(list(root.glob("*.json")), [])
+            plan = sync.plan_output(video, output)
+            self.assertTrue(plan.manifest.exists())
             self.assertIn("中文（修改翻译）", output.with_suffix(".srt").read_text(encoding="utf-8"))
-            report = json.loads(output.with_suffix(".alignment.json").read_text(encoding="utf-8"))
+            report = json.loads(plan.report.read_text(encoding="utf-8"))
             self.assertFalse(report["summary"]["accuracy_verified"])
 
     def test_extraction_keeps_container_offset_and_inserts_leading_silence(self):

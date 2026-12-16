@@ -11,6 +11,7 @@ import traceback
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import subtitle_sync as sync
 from lyric_alignment.backend import align_audio
+from lyric_alignment.resources import sha256
 from lyric_alignment.workflow import _write_json, cache_metadata, load_cache, load_coarse_cache, chinese_items, extract_timeline_audio
 from tools.regression_subtitles import evaluate
 from tools.benchmark_asr import read_srt
@@ -33,8 +34,12 @@ def main():
             _, lyrics = sync.load_lyrics(Path(case["lyrics"]), require_pairs=True)
             video = Path(case["video"])
             metadata = cache_metadata(video, [line.ja for line in lyrics], case.get("audio_source", "vocals"), sync._file_fingerprint)
-            if case.get("deterministic_separation") and case.get("audio_source", "vocals") == "vocals":
+            metadata["video_sha256"] = sha256(video)
+            if case.get("audio"):
+                metadata["external_audio_sha256"] = sha256(Path(case["audio"]))
+            elif case.get("deterministic_separation", True) and case.get("audio_source", "vocals") == "vocals":
                 metadata["audio_preparation"] = sync.DEMUCS_PROFILE
+            metadata["experimental"] = bool(case.get("experimental", False))
             cache = folder / "engine.json"
             result = load_cache(cache, metadata, len(lyrics))
             run_mode = "full_cache" if result is not None else "cold"
@@ -42,7 +47,7 @@ def main():
                 result = load_cache(Path(case["inference_cache"]), metadata, len(lyrics))
                 if result is not None:
                     run_mode = "assembly_replay"
-                    _write_json(cache, {"metadata": metadata, "acoustic_alignment": result})
+                    _write_json(cache, {"metadata": metadata, "audio_sha256": result.get("audio_sha256"), "acoustic_alignment": result})
                     print("REPLAY acoustic + phoneme evidence; assemble current line policy", flush=True)
             if result is None:
                 coarse_cache = load_coarse_cache(cache, metadata)
@@ -57,7 +62,11 @@ def main():
                     audio = folder / "audio.wav"
                     extract_timeline_audio(video, audio, sync)
                     if case.get("audio_source", "vocals") == "vocals":
-                        audio = sync.separate_vocals(audio, folder, deterministic=case.get("deterministic_separation", False))
+                        audio = sync.separate_vocals(audio, folder, deterministic=case.get("deterministic_separation", True))
+                digest = sha256(audio)
+                if coarse_cache and coarse_cache.get("audio_sha256") != digest:
+                    coarse_cache = None
+                    run_mode = "cold"
                 def save_frames(values, times, step):
                     import numpy as np
                     from lyric_alignment.resources import sha256
@@ -65,8 +74,8 @@ def main():
                                         step=step, audio_sha256=sha256(audio))
                 result = align_audio(audio, [line.ja for line in lyrics], coarse_cache=coarse_cache,
                     checkpoint=lambda partial: _write_json(cache, {"metadata": metadata, "acoustic_alignment": partial}),
-                    frame_checkpoint=save_frames if args.save_emissions else None)
-                _write_json(cache, {"metadata": metadata, "acoustic_alignment": result})
+                    experimental=metadata["experimental"], frame_checkpoint=save_frames if args.save_emissions else None)
+                _write_json(cache, {"metadata": metadata, "audio_sha256": digest, "acoustic_alignment": result})
             aligned = chinese_items(result, lyrics, sync.AlignmentItem)
             actual_path = folder / "generated.srt"
             sync.generate_srt(aligned, actual_path)

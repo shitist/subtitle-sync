@@ -68,6 +68,12 @@ class MvWhisperXTests(unittest.TestCase):
             changed = [sync.LyricLine("い", "新翻译")]
             self.assertIsNone(mv.load_cache(path, mv.metadata({"video": "test"}, changed), changed, sync))
 
+    def test_effective_match_threshold_is_part_of_alignment_cache_only(self):
+        lyrics = [sync.LyricLine("あ", "甲")]
+        transcript = {"video": "test"}
+        self.assertEqual(mv.metadata(transcript, lyrics, 55), mv.metadata(transcript, lyrics, 75))
+        self.assertNotEqual(mv.metadata(transcript, lyrics, 75), mv.metadata(transcript, lyrics, 90))
+
     def test_cached_transcription_still_passes_lyrics_to_whisperx(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -86,7 +92,7 @@ class MvWhisperXTests(unittest.TestCase):
                 sync.process_single(video, lyrics, output, no_burn=True, audio_source="original")
             self.assertEqual([line.ja for line in align.call_args.args[2]], ["あ", "い"])
             self.assertIn("00:00:01,100 --> 00:00:01,800", output.with_suffix(".srt").read_text(encoding="utf-8"))
-            report = json.loads(output.with_suffix(".alignment.json").read_text(encoding="utf-8"))
+            report = json.loads(sync.plan_output(video, output).report.read_text(encoding="utf-8"))
             self.assertEqual(report["summary"]["mode"], "whisperx")
             self.assertEqual(report["summary"]["estimated_lines"], 0)
 
@@ -105,10 +111,13 @@ class MvWhisperXTests(unittest.TestCase):
             unresolved = sync.AlignmentItem(None, None, "甲", source_text="あ", status="unresolved")
             with patch.object(sync, "extract_audio"), patch.object(sync, "_run"), \
                  patch.object(mv, "align_lyrics", return_value=([unresolved], backend)):
-                with self.assertRaisesRegex(RuntimeError, "第 1 行"):
-                    sync.process_single(video, lyrics, output, no_burn=True, audio_source="original")
+                result = sync.run_item(video, lambda: sync.process_single(
+                    video, lyrics, output, no_burn=True, audio_source="original"))
+            self.assertEqual(result.status, "failed")
+            self.assertIn("第 1 行", result.message)
             self.assertEqual(srt.read_text(encoding="utf-8"), "existing subtitle")
-            self.assertEqual(json.loads(output.with_suffix(".alignment.json").read_text(encoding="utf-8"))[
+            self.assertFalse(output.with_suffix(".alignment.json").exists())
+            self.assertEqual(json.loads(Path(result.outputs["report"]).read_text(encoding="utf-8"))[
                 "summary"]["unresolved_lines"], [1])
 
 

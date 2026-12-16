@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -16,14 +17,14 @@ from pathlib import Path
 from asr_models import LYRIC_MODEL
 from subtitle_style import DEFAULT_FONT, FONT_PRESETS
 from speech_catalog import ALIGN_MODELS, LANGUAGE_CODES, LANGUAGE_NAMES
+from subtitle_delivery import EVENT_PREFIX, plan_output
 
 from PySide6.QtCore import QObject, QSettings, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QFont, QFontDatabase, QPalette
+from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QFont, QFontDatabase, QIcon, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
-    QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -31,17 +32,25 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
-    QSplitter,
     QStyleFactory,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
+from PySide6.QtCore import QUrl
+from PySide6.QtGui import QDesktopServices, QActionGroup
+from PySide6.QtWidgets import QHeaderView, QTreeWidget, QTreeWidgetItem, QSizePolicy
+from studio_ui import (THEMES, ClearPathButton, MenuButton, Poster, Switch, Selector,
+                       OutputSwitch, SubtitleSize, decorate, icon, style)
+from subtitle_delivery import batch_plans
+from subtitle_review_gui import DetailsDialog, ReviewDialog
+from backend_manifest import VERSION
 
 
 if sys.platform == "win32":
@@ -53,15 +62,10 @@ if sys.platform == "win32":
                 pass
 
 
-if getattr(sys, "frozen", False):
+FROZEN = getattr(sys, "frozen", False)
+if FROZEN:
     EXE_DIR = Path(sys.executable).parent
-    external_script = EXE_DIR / "subtitle_sync.py"
-    if external_script.exists():
-        APP_DIR = EXE_DIR
-    elif hasattr(sys, "_MEIPASS"):
-        APP_DIR = Path(sys._MEIPASS)
-    else:
-        APP_DIR = EXE_DIR
+    APP_DIR = Path(getattr(sys, "_MEIPASS", EXE_DIR))
 else:
     EXE_DIR = Path(__file__).parent
     APP_DIR = Path(__file__).parent
@@ -97,8 +101,8 @@ STAGE_PROGRESS = {
 MODEL_OPTIONS = (
     {
         "id": LYRIC_MODEL,
-        "label": "歌词声学对齐（推荐）",
-        "description": "MMS+TIFA路线：轻量准确，推荐使用。",
+        "label": "MMS + TIFA 声学对齐（推荐）",
+        "description": "",
     },
     {
         "id": "large-v3",
@@ -121,40 +125,6 @@ MODEL_OPTIONS = (
         "description": "WhisperX 路线：识别后用日文原词声学对齐。识别模型较小。",
     },
 )
-
-THEMES = {
-    "light": {
-        "window": "#f4f5f7",
-        "surface": "#ffffff",
-        "surface_alt": "#f8f9fa",
-        "border": "#d8dce2",
-        "text": "#20242a",
-        "muted": "#68707b",
-        "accent": "#18794e",
-        "accent_hover": "#11663f",
-        "accent_soft": "#e7f4ed",
-        "success": "#18794e",
-        "warning": "#a15c00",
-        "error": "#c53929",
-        "selection": "#cce9da",
-    },
-    "dark": {
-        "window": "#111315",
-        "surface": "#1a1d20",
-        "surface_alt": "#202428",
-        "border": "#34393f",
-        "text": "#eef0f2",
-        "muted": "#a0a7af",
-        "accent": "#46b97a",
-        "accent_hover": "#58c98b",
-        "accent_soft": "#173728",
-        "success": "#55c98a",
-        "warning": "#e7a63a",
-        "error": "#ef6a61",
-        "selection": "#24563b",
-    },
-}
-
 
 class _MessageBoxAdapter:
     """保留简洁的调用接口，也方便无界面测试替换。"""
@@ -201,6 +171,48 @@ def _creation_flags() -> int:
     return subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 
+def _default_output(video: Path) -> Path:
+    return plan_output(video).video
+
+
+def _review_report_path(config: dict) -> Path:
+    plan = plan_output(config["video"], config["output"], no_burn=True)
+    return plan.current_report(config["video"])
+
+
+def _trim_task_logs(directory, retry=None):
+    """Group by completed task, leaving live tasks, latest.* and unrelated files alone."""
+    if not directory.is_dir() or directory.is_symlink() or directory.resolve() != directory.absolute():
+        return
+    completed = []
+    for path in directory.glob("run-*.json"):
+        if path.is_symlink() or not re.fullmatch(r"run-\d{8}-\d{6}(?:-\d{6})?", path.stem):
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if (isinstance(data, dict) and data.get("run_id") == path.stem[4:]
+                and data.get("finished_at") and data.get("status") not in (None, "starting", "running")):
+            completed.append(path)
+    for path in sorted(completed, reverse=True)[10:]:
+        for suffix in (".log", ".options.json", ".result.json", ".retry.json", ".cancel", ".json"):
+            part = path.with_suffix(suffix)
+            if part != retry and not part.is_symlink():
+                part.unlink(missing_ok=True)
+
+
+def _backend_script() -> tuple[Path, str]:
+    external = os.environ.get("SUBTITLE_SYNC_BACKEND", "").strip()
+    if not FROZEN or not external:
+        return SYNC_SCRIPT, "内置后端" if FROZEN else "项目后端"
+    from backend_manifest import verify_bundle
+
+    directory = Path(external).expanduser().resolve()
+    verify_bundle(directory)
+    return directory / "subtitle_sync.py", "外部后端"
+
+
 def _candidate_pythons(include_align: bool = False, include_speech: bool = False) -> list[tuple[str, str, int]]:
     """列出候选解释器；返回 (路径, 来源, 优先级)。"""
     candidates: list[tuple[str, str, int]] = []
@@ -208,7 +220,11 @@ def _candidate_pythons(include_align: bool = False, include_speech: bool = False
     if override:
         candidates.append((override, "SUBTITLE_SYNC_PYTHON", 100))
 
-    project_roots = list(dict.fromkeys([APP_DIR, EXE_DIR]))
+    external = os.environ.get("SUBTITLE_SYNC_BACKEND", "").strip() if FROZEN else ""
+    project_roots = [APP_DIR, EXE_DIR]
+    if external:
+        project_roots.insert(0, Path(external).expanduser().resolve())
+    project_roots = list(dict.fromkeys(project_roots))
     if EXE_DIR.name.lower() in {"release", "dist"}:
         project_roots.append(EXE_DIR.parent)
     for root in project_roots:
@@ -356,12 +372,92 @@ def _find_python(required_modules: set[str]) -> tuple[dict, list[dict]]:
     )
 
 
+def _find_alignment_python() -> tuple[dict, list[dict]]:
+    candidates = _candidate_pythons(include_align=True)
+    if not candidates:
+        raise RuntimeError(f"未找到歌词对齐环境。安装组件：{_requirements_path(align=True)}")
+    probes = [_probe_python(path, source, priority) for path, source, priority in candidates]
+    selected = _choose_python(probes, {"g2pflow", "fugashi", "unidic", "num2words"})
+    if not selected:
+        checked = "\n".join(probe["path"] for probe in probes)
+        raise RuntimeError(f"歌词对齐专用环境缺少读音组件。\n{checked}\n{_requirements_path(align=True)}")
+    return selected, probes
+
+
+def _find_diagnostic_python(route: str, required_modules: set[str]) -> tuple[dict, list[dict]]:
+    candidates = _candidate_pythons(include_align=route == "align", include_speech=route != "align")
+    probes = [_probe_python(path, source, priority) for path, source, priority in candidates]
+    available = [probe for probe in probes if probe.get("version")]
+    if not available:
+        raise RuntimeError("未找到可运行诊断的 Python。")
+    env_name = ".venv-align" if route == "align" else ".venv-whisperx"
+    preferred = [probe for probe in available if Path(probe["path"]).parent.parent.name.casefold() == env_name]
+    selected = preferred[0] if preferred else _choose_python(available, required_modules) or available[0]
+    return selected, probes
+
+
 def _write_json(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
     with open(temporary, "w", encoding="utf-8") as handle:
         json.dump(payload, handle, ensure_ascii=False, indent=2)
     os.replace(temporary, path)
+
+
+def _event_from_line(line: str) -> dict | None:
+    if not line.startswith(EVENT_PREFIX):
+        return None
+    try:
+        payload = json.loads(line[len(EVENT_PREFIX):])
+    except ValueError:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _item_details(items: list[dict]) -> str:
+    labels = {"success": "成功", "draft": "草稿", "failed": "失败", "skipped": "跳过", "cancelled": "取消"}
+    lines = []
+    for item in items:
+        lines.append(f"{labels.get(item.get('status'), item.get('status', ''))} · {item.get('input', '')}")
+        details = " · ".join(str(value) for value in (item.get("stage"), item.get("message")) if value)
+        if details:
+            lines.append(f"  {details}")
+        for output in item.get("outputs", {}).values():
+            if output:
+                lines.append(f"  {output}")
+        if item.get("error_log"):
+            lines.append(f"  日志 {item['error_log']}")
+    return "\n".join(lines)
+
+
+def _validated_item(item: dict, no_burn: bool) -> dict:
+    if item.get("status") not in {"success", "draft"}:
+        return item
+    outputs = item.get("outputs", {})
+    expected = ("srt", "report") if no_burn or item["status"] == "draft" else ("srt", "report", "video")
+    missing = [kind for kind in expected if not outputs.get(kind) or not Path(outputs[kind]).is_file()]
+    if missing:
+        return dict(item, status="failed", message=f"缺少成果文件：{'、'.join(missing)}")
+    return item
+
+
+def _summarize_result(items: list[dict], exit_code: int, *, cancelled: bool, strict: bool, batch: bool):
+    counts = {status: sum(item.get("status") == status for item in items)
+              for status in ("success", "draft", "failed", "skipped", "cancelled")}
+    summary = " · ".join(f"{label} {counts[key]}" for key, label in
+                         (("success", "成功"), ("draft", "草稿"), ("failed", "失败"),
+                          ("skipped", "跳过"), ("cancelled", "取消")) if counts[key])
+    if counts["cancelled"] or exit_code == 130 or cancelled:
+        return "cancelled", summary or "已取消", "warning"
+    if counts["failed"] or counts["skipped"]:
+        if counts["success"] or counts["draft"]:
+            return "partial", summary, "warning"
+        return "failed", summary, "error"
+    if exit_code == 2 or counts["draft"]:
+        return "draft", summary or "已生成草稿", "warning"
+    if exit_code != 0 or (strict and not items):
+        return "failed", "没有可处理的视频" if batch and not items and exit_code == 1 else "处理失败", "error"
+    return "completed", summary if batch and summary else "处理完成", "success"
 
 
 def classify_dropped_paths(paths: list[str]) -> dict[str, str]:
@@ -391,6 +487,7 @@ def parse_runtime_line(raw_line: str) -> dict | None:
         return {
             "kind": "stage",
             "stage": stage,
+            "total": total,
             "progress": STAGE_PROGRESS.get(total, {}).get(
                 stage,
                 round(stage / max(total, 1) * 95),
@@ -524,7 +621,7 @@ def parse_runtime_line(raw_line: str) -> dict | None:
 
 def _build_processing_command(python_exe: str, config: dict) -> list[str]:
     """根据界面中有限的选项构建核心脚本命令。"""
-    command = [python_exe, "-u", str(SYNC_SCRIPT)]
+    command = [python_exe, "-X", "utf8", "-u", str(config.get("backend_script", SYNC_SCRIPT))]
     speech = config.get("task") == "speech"
     if speech:
         command += ["--task", "speech", "--language", config.get("language", "auto")]
@@ -561,6 +658,12 @@ def _build_processing_command(python_exe: str, config: dict) -> list[str]:
         command.append("--ocr-assist")
         if config.get("refresh"):
             command.append("--refresh-ocr")
+    if config.get("project_options_path"):
+        command += ["--project-options", str(config["project_options_path"])]
+    for key, flag in (("cancel_file", "--cancel-file"), ("retry_results", "--retry-results"),
+                      ("job_results", "--job-results")):
+        if config.get(key):
+            command += [flag, str(config[key])]
     return command
 
 
@@ -571,7 +674,12 @@ class PathLineEdit(QLineEdit):
         super().__init__(parent)
         self.directories = directories
         self.setAcceptDrops(True)
-        self.setClearButtonEnabled(True)
+        self.clear_path = ClearPathButton(self)
+        self.setTextMargins(0, 0, 22, 0)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.clear_path.setGeometry(self.width()-32, 0, 30, self.height())
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         if event.mimeData().hasUrls():
@@ -581,6 +689,10 @@ class PathLineEdit(QLineEdit):
 
     def dropEvent(self, event: QDropEvent) -> None:
         local_paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+        if len(local_paths) > 1 and not self.directories and hasattr(self.window(), "_on_files_dropped"):
+            self.window()._on_files_dropped(local_paths)
+            event.acceptProposedAction()
+            return
         path = next(
             (
                 value
@@ -602,20 +714,32 @@ class AppSignals(QObject):
     status = Signal(str, str)
     message = Signal(str, str, str)
     runningChanged = Signal(bool)
+    result = Signal(dict)
 
 
 class App(QMainWindow):
-    def __init__(self):
+    def __init__(self, *, settings=None):
         super().__init__()
-        self.setWindowTitle("Subtitle Sync")
+        self.setWindowTitle(f"Subtitle Sync {VERSION}")
         self.setMinimumSize(720, 560)
-        self.resize(900, 720)
+        self.resize(1060, 682)
 
         self.running = False
+        self._cancel_requested = threading.Event()
+        self._process_lock = threading.Lock()
+        self._process = None
+        self._cancel_path = None
+        self._close_when_finished = False
+        self._active_result_callback = None
+        self._review_window = None
+        self._last_batch_config = None
+        self._last_batch_results = None
         self._started_monotonic = 0.0
+        self._phase_names = []
+        self._stage_file = None
         self._theme_mode = "system"
         self._colors = THEMES["light"]
-        self._settings = QSettings("SubtitleSync", "SubtitleSync")
+        self._settings = settings if settings is not None else QSettings("SubtitleSync", "SubtitleSync")
         self._active_task = None
         self._task_states = {}
         self._signals = AppSignals()
@@ -623,6 +747,7 @@ class App(QMainWindow):
         self._signals.status.connect(self._apply_status)
         self._signals.message.connect(self._display_message)
         self._signals.runningChanged.connect(self._apply_running_state)
+        self._signals.result.connect(self._receive_result)
 
         self._build_ui()
         saved_task = self._settings.value("processing/task", "lyrics")
@@ -634,9 +759,8 @@ class App(QMainWindow):
         self._elapsed_timer.timeout.connect(self._update_elapsed)
 
         saved_theme = self._settings.value("appearance/theme", "system")
-        index = self.theme_combo.findData(saved_theme)
-        self.theme_combo.setCurrentIndex(index if index >= 0 else 0)
-        self._theme_mode = self.theme_combo.currentData()
+        self._theme_mode = saved_theme if saved_theme in self.theme_actions else "system"
+        self.theme_actions[self._theme_mode].setChecked(True)
         self._apply_theme()
 
         hints = QApplication.styleHints()
@@ -657,106 +781,121 @@ class App(QMainWindow):
         header_layout.setContentsMargins(24, 15, 24, 14)
         header_layout.setSpacing(16)
 
-        title_box = QVBoxLayout()
-        title_box.setSpacing(1)
-        title = QLabel("字幕对轴")
-        title.setObjectName("appTitle")
-        subtitle = QLabel("视频自动字幕 · MV 歌词打轴")
-        subtitle.setObjectName("mutedLabel")
-        title_box.addWidget(title)
-        title_box.addWidget(subtitle)
-        header_layout.addLayout(title_box)
+        logo = QLabel()
+        logo.setPixmap(icon("wave", "#8975fa", 30).pixmap(30, 30))
+        header_layout.addWidget(logo)
+        header_layout.addWidget(QLabel("Subtitle Sync", objectName="appTitle"))
+        header_layout.addWidget(QLabel(f"v{VERSION}", objectName="badge"))
         header_layout.addStretch()
-
-        theme_label = QLabel("外观")
-        theme_label.setObjectName("mutedLabel")
-        self.theme_combo = QComboBox()
-        self.theme_combo.setObjectName("themeCombo")
-        self.theme_combo.addItem("跟随系统", "system")
-        self.theme_combo.addItem("浅色", "light")
-        self.theme_combo.addItem("深色", "dark")
-        self.theme_combo.setMinimumWidth(112)
-        self.theme_combo.currentIndexChanged.connect(self._on_theme_selected)
-        header_layout.addWidget(theme_label)
-        header_layout.addWidget(self.theme_combo)
+        self.task_combo = Switch(("MV 歌词打轴", "lyrics"), ("视频自动字幕", "speech"))
+        header_layout.addWidget(self.task_combo)
+        header_layout.addStretch()
+        self.tools_btn = MenuButton("设置", objectName="quietButton")
+        decorate(self.tools_btn, "sliders")
+        tools = QMenu(self.tools_btn)
+        themes = tools.addMenu("外观")
+        group = QActionGroup(themes)
+        self.theme_actions = {}
+        for label, key in (("跟随系统", "system"), ("浅色", "light"), ("深色", "dark")):
+            action = themes.addAction(label)
+            action.setCheckable(True)
+            group.addAction(action)
+            action.triggered.connect(lambda checked=False, mode=key: self._on_theme_selected(mode))
+            self.theme_actions[key] = action
+        self.report_action = tools.addAction("打开当前对齐报告", self._open_report)
+        self.doctor_action = tools.addAction("检查当前环境", self._show_environment)
+        self.cache_action = tools.addAction("管理缓存", self._show_cache)
+        self.results_action = tools.addAction("查看本次结果", self._show_task_results)
+        self.results_action.setEnabled(False)
+        self.retry_action = tools.addAction("仅重试失败项", self._retry_failed)
+        self.retry_action.setEnabled(False)
+        tools.addSeparator()
+        self.experimental_action = tools.addAction("启用实验对齐")
+        self.experimental_action.setCheckable(True)
+        self.experimental_action.setToolTip("额外计算重复段候选，试听后可手动采用。句首和句尾的独立判断默认启用。")
+        self.allow_partial_action = tools.addAction("允许缺行时烧录草稿")
+        self.allow_partial_action.setCheckable(True)
+        self.tools_btn.setMenu(tools)
+        header_layout.addWidget(self.tools_btn)
         root.addWidget(header)
 
-        splitter = QSplitter(Qt.Orientation.Vertical)
-        splitter.setObjectName("mainSplitter")
-        splitter.setChildrenCollapsible(False)
-        root.addWidget(splitter, 1)
-
-        form_scroll = QScrollArea()
-        form_scroll.setObjectName("formScroll")
-        form_scroll.setWidgetResizable(True)
-        form_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        form_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        form_scroll.setMinimumHeight(285)
-        form_content = QWidget()
-        form_layout = QVBoxLayout(form_content)
-        form_layout.setContentsMargins(24, 18, 24, 16)
-        form_layout.setSpacing(14)
-        form_scroll.setWidget(form_content)
-
-        task_row = QHBoxLayout()
-        task_row.addWidget(QLabel("处理模式"))
-        self.task_combo = QComboBox()
-        self.task_combo.addItem("MV 歌词打轴", "lyrics")
-        self.task_combo.addItem("视频自动字幕", "speech")
-        task_row.addWidget(self.task_combo, 1)
-        form_layout.addLayout(task_row)
-
+        self.review_btn = QPushButton("歌词校对", objectName="toolbarAction")
+        workspace = QHBoxLayout()
+        workspace.setContentsMargins(22, 16, 22, 16)
+        workspace.setSpacing(22)
+        root.addLayout(workspace, 1)
         self.mode_tabs = QTabWidget()
-        self.mode_tabs.setDocumentMode(True)
+        self.mode_tabs.tabBar().setDrawBase(False)
         self.mode_tabs.addTab(self._build_single_page(), "单文件")
         self.mode_tabs.addTab(self._build_batch_page(), "批量处理")
-        form_layout.addWidget(self.mode_tabs)
-        form_layout.addWidget(self._build_options_card())
-        form_layout.addStretch()
-        splitter.addWidget(form_scroll)
-        splitter.addWidget(self._build_log_panel())
-        splitter.setSizes([470, 150])
-        splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 2)
-
+        self.mode_tabs.currentChanged.connect(self._update_project_controls)
+        workspace.addWidget(self.mode_tabs, 5)
+        scroll = QScrollArea()
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(self._build_options_card())
+        scroll.setMinimumWidth(320)
+        scroll.setMaximumWidth(414)
+        workspace.addWidget(scroll, 3)
+        self.log_panel = self._build_log_panel()
+        self.log_panel.setFixedHeight(142)
+        self.log_panel.hide()
+        root.addWidget(self.log_panel)
         footer = QFrame()
         footer.setObjectName("footer")
         footer_layout = QVBoxLayout(footer)
         footer_layout.setContentsMargins(24, 11, 24, 13)
         footer_layout.setSpacing(8)
 
-        status_row = QHBoxLayout()
-        self.status_label = QLabel("等待开始")
-        self.status_label.setObjectName("statusLabel")
-        self.status_label.setProperty("kind", "idle")
-        self.elapsed_label = QLabel("")
-        self.elapsed_label.setObjectName("mutedLabel")
-        status_row.addWidget(self.status_label)
-        status_row.addStretch()
-        status_row.addWidget(self.elapsed_label)
-        footer_layout.addLayout(status_row)
-
+        self.stages = QLabel(objectName="mutedLabel")
+        self.stages.hide()
+        footer_layout.addWidget(self.stages)
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.setTextVisible(False)
-        self.progress_bar.setFixedHeight(6)
+        self.progress_bar.setFixedHeight(4)
+        self.progress_bar.hide()
         footer_layout.addWidget(self.progress_bar)
-
         action_row = QHBoxLayout()
-        action_row.setSpacing(8)
-        self.open_logs_btn = QPushButton("打开日志目录")
-        self.open_logs_btn.clicked.connect(self._open_log_directory)
-        action_row.addWidget(self.open_logs_btn)
-        action_row.addStretch()
+        self.status_label = QLabel("准备就绪", objectName="statusLabel")
+        self.status_label.setProperty("kind", "idle")
+        self.status_label.setWordWrap(True)
+        self.status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.elapsed_label = QLabel(objectName="mutedLabel")
+        action_row.addWidget(self.status_label, 1)
+        action_row.addWidget(self.elapsed_label)
+        self.open_output = QPushButton("打开视频", objectName="toolbarAction")
+        self.open_folder = QPushButton("打开目录", objectName="quietButton")
+        for button in (self.open_output, self.open_folder):
+            button.hide()
+            button.clicked.connect(lambda checked=False, btn=button:
+                                   QDesktopServices.openUrl(QUrl.fromLocalFile(btn.property("path"))))
+            action_row.addWidget(button)
+        self.log_toggle = QPushButton("运行记录", objectName="quietButton", checkable=True)
+        decorate(self.log_toggle, "logs")
+        self.log_toggle.toggled.connect(self.log_panel.setVisible)
+        action_row.addWidget(self.log_toggle)
+        decorate(self.review_btn, "review")
+        self.review_btn.clicked.connect(self._show_review)
+        action_row.addWidget(self.review_btn)
+        self.cancel_btn = QPushButton("取消任务")
+        self.cancel_btn.clicked.connect(self._cancel)
+        self.cancel_btn.hide()
+        action_row.addWidget(self.cancel_btn)
         self.start_btn = QPushButton("开始处理")
         self.start_btn.setObjectName("primaryButton")
-        self.start_btn.setMinimumWidth(124)
+        decorate(self.start_btn, "play")
         self.start_btn.clicked.connect(self._start)
         action_row.addWidget(self.start_btn)
         footer_layout.addLayout(action_row)
         root.addWidget(footer)
-        self.task_combo.currentIndexChanged.connect(self._task_changed)
+        self.task_combo.currentChanged.connect(self._task_changed)
+        for edit in (self.video_edit, self.lyrics_edit, self.output_edit):
+            edit.textChanged.connect(self._clear_result)
+        self.mode_tabs.currentChanged.connect(self._clear_result)
+        self.task_combo.currentChanged.connect(self._clear_result)
 
     def _build_single_page(self) -> QWidget:
         page = QWidget()
@@ -764,21 +903,27 @@ class App(QMainWindow):
         layout.setContentsMargins(0, 10, 0, 4)
         layout.setSpacing(11)
 
+        self.poster = Poster()
+        self.poster.browse.connect(self._browse_video)
+        self.poster.dropped.connect(self._on_files_dropped)
+        layout.addWidget(self.poster, 1)
         file_row = QHBoxLayout()
         file_row.setSpacing(11)
         card = QFrame()
         card.setObjectName("card")
         grid = QGridLayout(card)
-        grid.setContentsMargins(16, 14, 16, 14)
+        grid.setContentsMargins(0, 2, 0, 0)
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(10)
         grid.setColumnStretch(1, 1)
 
         self.video_edit = PathLineEdit()
+        self.video_edit.textChanged.connect(self.poster.set_path)
         self.video_edit.setPlaceholderText("选择或拖入视频文件")
         self.video_edit.pathDropped.connect(lambda value: self._on_video_selected(Path(value)))
         self.lyrics_edit = PathLineEdit()
         self.lyrics_edit.setPlaceholderText("选择或拖入 UTF-8 歌词文本")
+        self.lyrics_edit.setToolTip("也支持带 BOM 的 UTF-16 文本。")
         self.output_edit = PathLineEdit()
         self.output_edit.setPlaceholderText("不填写时自动命名")
 
@@ -798,7 +943,7 @@ class App(QMainWindow):
         card = QFrame()
         card.setObjectName("card")
         grid = QGridLayout(card)
-        grid.setContentsMargins(16, 14, 16, 14)
+        grid.setContentsMargins(0, 2, 0, 0)
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(10)
         grid.setColumnStretch(1, 1)
@@ -807,22 +952,36 @@ class App(QMainWindow):
         self.video_dir_edit.setPlaceholderText("选择或拖入视频目录")
         self.lyrics_dir_edit = PathLineEdit(directories=True)
         self.lyrics_dir_edit.setPlaceholderText("选择或拖入 UTF-8 歌词文本目录")
+        self.lyrics_dir_edit.setToolTip("也支持带 BOM 的 UTF-16 文本。")
         self.output_dir_edit = PathLineEdit(directories=True)
         self.output_dir_edit.setPlaceholderText(self.output_edit.placeholderText())
 
         self._add_path_row(grid, 0, "视频", self.video_dir_edit, lambda: self._browse_dir(self.video_dir_edit))
         self.lyrics_dir_row = self._add_path_row(grid, 1, "歌词", self.lyrics_dir_edit, lambda: self._browse_dir(self.lyrics_dir_edit))
         self._add_path_row(grid, 2, "输出", self.output_dir_edit, lambda: self._browse_dir(self.output_dir_edit))
+        self.queue = QTreeWidget()
+        self.queue.setHeaderLabels(["文件", "状态", "耗时"])
+        self.queue.setRootIsDecorated(False)
+        self.queue.header().setStretchLastSection(False)
+        self.queue.header().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.queue.header().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.queue.header().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.queue_rows = {}
+        self.queue_times = {}
+        self.video_dir_edit.textChanged.connect(self._populate_queue)
+        layout.addWidget(self.queue, 1)
         layout.addWidget(card)
         return page
 
     def _add_path_row(self, grid: QGridLayout, row: int, label: str, edit: QLineEdit, callback) -> tuple:
         label_widget = QLabel(label)
         label_widget.setObjectName("fieldLabel")
-        label_widget.setMinimumWidth(64)
-        button = QPushButton("选择")
-        button.setObjectName("pathButton")
-        button.setFixedWidth(62)
+        label_widget.setMinimumWidth(36)
+        button = QPushButton()
+        button.setAccessibleName("选择"+label)
+        button.setToolTip("选择"+label)
+        button.setFixedWidth(40)
+        decorate(button, "folder")
         button.clicked.connect(callback)
         grid.addWidget(label_widget, row, 0)
         grid.addWidget(edit, row, 1)
@@ -831,19 +990,19 @@ class App(QMainWindow):
 
     def _build_options_card(self) -> QWidget:
         card = QFrame()
-        card.setObjectName("card")
+        card.setObjectName("settings")
         grid = self.options_grid = QGridLayout(card)
-        grid.setContentsMargins(16, 13, 16, 13)
+        grid.setContentsMargins(19, 18, 19, 16)
         grid.setHorizontalSpacing(14)
-        grid.setVerticalSpacing(9)
+        grid.setVerticalSpacing(10)
 
         heading = QLabel("处理设置")
         heading.setObjectName("sectionTitle")
-        grid.addWidget(heading, 0, 0, 1, 4)
+        grid.addWidget(heading, 0, 0, 1, 2)
 
         model_label = self.model_field_label = QLabel("打轴方式")
         model_label.setObjectName("fieldLabel")
-        self.model_combo = QComboBox()
+        self.model_combo = Selector()
         for index, option in enumerate(MODEL_OPTIONS):
             self.model_combo.addItem(option["label"], option["id"])
             self.model_combo.setItemData(
@@ -854,26 +1013,29 @@ class App(QMainWindow):
         self.model_description = QLabel()
         self.model_description.setObjectName("mutedLabel")
         self.model_description.setWordWrap(True)
+        self.model_description.setContentsMargins(0, 0, 0, 10)
         self.model_combo.currentIndexChanged.connect(self._update_model_description)
         self._update_model_description()
-        grid.addWidget(model_label, 1, 0)
-        grid.addWidget(self.model_combo, 1, 1, 1, 3)
-        grid.addWidget(self.model_description, 2, 1, 1, 3)
-
+        grid.addWidget(model_label, 1, 0, 1, 2)
+        grid.addWidget(self.model_combo, 2, 0, 1, 2)
+        grid.addWidget(self.model_description, 3, 0, 1, 2)
         source_label = self.source_field_label = QLabel("识别音源")
         source_label.setObjectName("fieldLabel")
-        self.audio_source_combo = QComboBox()
+        self.audio_source_combo = Selector()
         self.audio_source_combo.addItem("分离人声（较慢）", "vocals")
         self.audio_source_combo.addItem("原始音频（较快）", "original")
         self.audio_source_combo.setToolTip(
             "分离人声：提取人声后打轴。\n"
             "原始音频：使用视频中的混合音频打轴。"
         )
-        grid.addWidget(source_label, 3, 0)
-        grid.addWidget(self.audio_source_combo, 3, 1)
+        # Keep a single group in the grid when switching between lyrics and speech.
+        input_options = QVBoxLayout()
+        input_options.setSpacing(8)
+        input_options.addWidget(source_label)
+        input_options.addWidget(self.audio_source_combo)
+        grid.addLayout(input_options, 4, 0, 1, 2)
 
-        self.no_burn_cb = QCheckBox("仅生成 SRT")
-        self.no_burn_cb.setToolTip("生成 SRT 和对轴报告。")
+        self.no_burn_cb = OutputSwitch()
         self.refresh_cb = QCheckBox("重新识别")
         self.refresh_cb.setToolTip("忽略已有转录缓存，重新提取音频并识别。")
         self.ocr_assist_cb = QCheckBox("画面歌词辅助")
@@ -883,15 +1045,22 @@ class App(QMainWindow):
         self.no_vad_cb = QCheckBox("禁用 VAD")
         self.no_vad_cb.setToolTip("保留所有音频区间。")
         self.option_checks = QWidget()
+        grid.addWidget(QLabel("输出格式", objectName="fieldLabel"), 6, 0, 1, 2)
+        grid.addWidget(self.no_burn_cb, 7, 0, 1, 2)
+        self.advanced = QPushButton("高级设置", objectName="quietButton", checkable=True)
+        decorate(self.advanced, "arrow")
+        grid.addWidget(self.advanced, 10, 0, 1, 2, Qt.AlignLeft)
         checks_layout = QHBoxLayout(self.option_checks)
         checks_layout.setContentsMargins(0, 0, 0, 0)
-        checks_layout.setSpacing(18)
-        for checkbox in (self.no_vad_cb, self.ocr_assist_cb, self.no_burn_cb, self.refresh_cb):
+        for checkbox in (self.no_vad_cb, self.ocr_assist_cb, self.refresh_cb):
             checks_layout.addWidget(checkbox)
         checks_layout.addStretch()
-        grid.addWidget(self.option_checks, 4, 1, 1, 3)
-
-        self.subtitle_font_combo = QComboBox()
+        self.option_checks.hide()
+        self.advanced.toggled.connect(self.option_checks.setVisible)
+        self.advanced.toggled.connect(lambda on: decorate(self.advanced, "down" if on else "arrow"))
+        grid.addWidget(self.option_checks, 11, 0, 1, 2)
+        grid.setRowStretch(12, 1)
+        self.subtitle_font_combo = Selector()
         installed = set(QFontDatabase.families())
         for key, preset in FONT_PRESETS.items():
             if key != "yahei" or preset["family"] in installed:
@@ -899,7 +1068,7 @@ class App(QMainWindow):
         saved_font = self._settings.value("subtitles/font", DEFAULT_FONT)
         saved_index = self.subtitle_font_combo.findData(saved_font)
         self.subtitle_font_combo.setCurrentIndex(max(0, saved_index))
-        self.subtitle_size_spin = QDoubleSpinBox()
+        self.subtitle_size_spin = SubtitleSize()
         self.subtitle_size_spin.setRange(6, 96)
         self.subtitle_size_spin.setDecimals(1)
         self.subtitle_size_spin.setSingleStep(0.5)
@@ -908,24 +1077,30 @@ class App(QMainWindow):
         self.subtitle_size_spin.setToolTip("ASS 相对字号，与 FFmpeg 工具箱一致。")
         self.font_field_label = QLabel("字幕字体")
         self.size_field_label = QLabel("字号")
-        grid.addWidget(self.font_field_label, 5, 0)
-        grid.addWidget(self.subtitle_font_combo, 5, 1)
-        grid.addWidget(self.size_field_label, 5, 2)
-        grid.addWidget(self.subtitle_size_spin, 5, 3)
+        self.font_field_label.setObjectName("fieldLabel")
+        self.size_field_label.setObjectName("fieldLabel")
+        grid.addWidget(self.font_field_label, 8, 0)
+        grid.addWidget(self.subtitle_font_combo, 9, 0)
+        grid.addWidget(self.size_field_label, 8, 1)
+        grid.addWidget(self.subtitle_size_spin, 9, 1)
         self.language_label = QLabel("识别语言")
-        self.language_combo = QComboBox()
+        self.language_combo = Selector()
         self.language_combo.addItem("自动检测", "auto")
         preferred = ["zh", "ja", "en", "ko", "yue"]
         for code in preferred + [c for c in LANGUAGE_CODES if c not in preferred]:
             self.language_combo.addItem(f"{LANGUAGE_NAMES.get(code, code)} · {code}", code)
         self.language_combo.currentIndexChanged.connect(self._update_language_hint)
-        grid.addWidget(self.language_label, 6, 0)
-        grid.addWidget(self.language_combo, 6, 1, 1, 3)
+        self.language_label.setObjectName("fieldLabel")
+        input_options.addWidget(self.language_label)
+        input_options.addWidget(self.language_combo)
+        for combo in (self.subtitle_font_combo, self.language_combo, self.model_combo, self.audio_source_combo):
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(4)
         self.subtitle_font_combo.currentIndexChanged.connect(self._subtitle_font_changed)
         self.subtitle_size_spin.valueChanged.connect(self._remember_subtitle_style)
-        self.no_burn_cb.toggled.connect(self._update_subtitle_controls)
+        self.no_burn_cb.currentChanged.connect(self._update_subtitle_controls)
         self._update_subtitle_controls()
-        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(0, 1)
         self._update_model_description()
         return card
 
@@ -952,6 +1127,7 @@ class App(QMainWindow):
             description = {"large-v3": "识别准确度优先。", "large-v3-turbo": "处理更快，适合一般视频。",
                            "medium": "速度与准确度折中。", "small": "资源占用较低，适合清晰语音。"}[model_id]
         self.model_description.setText(description)
+        self.model_description.setVisible(bool(description))
         self._update_engine_controls()
 
     def _update_engine_controls(self) -> None:
@@ -961,11 +1137,20 @@ class App(QMainWindow):
         speech = self.task_combo.currentData() == "speech"
         self.no_vad_cb.setEnabled(not self.running and not acoustic)
         self.ocr_assist_cb.setEnabled(not self.running and not acoustic and not speech)
-        self.ocr_assist_cb.setVisible(not speech)
+        self.ocr_assist_cb.setVisible(not speech and not acoustic)
+        self.no_vad_cb.setVisible(not acoustic)
         self.no_vad_cb.setText("启用 VAD" if speech else "禁用 VAD")
         self.refresh_cb.setText("重新对齐" if acoustic else "重新识别")
         self.no_vad_cb.setToolTip("歌词声学对齐始终保留整曲音频，不使用 VAD 裁切。" if acoustic else "保留所有音频区间。")
         self.ocr_assist_cb.setToolTip("歌词声学对齐使用音频与日文原词。" if acoustic else "用画面中已有的歌词校正局部漂移。")
+        self._update_project_controls()
+
+    def _update_project_controls(self, *_args) -> None:
+        acoustic = self.task_combo.currentData() == "lyrics" and self.model_combo.currentData() == LYRIC_MODEL
+        self.review_btn.setVisible(acoustic and self.mode_tabs.currentIndex() == 0)
+        self.review_btn.setEnabled(not self.running)
+        self.experimental_action.setEnabled(acoustic and not self.running)
+        self.allow_partial_action.setEnabled(self.task_combo.currentData() == "lyrics" and not self.running)
 
     def _update_language_hint(self) -> None:
         language = self.language_combo.currentData()
@@ -1004,19 +1189,8 @@ class App(QMainWindow):
             widget.setVisible(not speech)
         for widget in (self.language_label, self.language_combo):
             widget.setVisible(speech)
-        # Reuse the same controls while keeping each mode's field order compact.
-        placements = (
-            (self.language_label, 3 if speech else 6, 0, 1),
-            (self.language_combo, 3 if speech else 6, 1, 3),
-            (self.option_checks, 4, 1, 3),
-            (self.font_field_label, 5, 0, 1),
-            (self.subtitle_font_combo, 5, 1, 1),
-            (self.size_field_label, 5, 2, 1),
-            (self.subtitle_size_spin, 5, 3, 1),
-        )
-        for widget, row, column, span in placements:
-            self.options_grid.removeWidget(widget)
-            self.options_grid.addWidget(widget, row, column, 1, span)
+        self.poster.speech = speech
+        self.poster.update()
         self.model_field_label.setText("识别模型" if speech else "打轴方式")
         self._active_task = task
         self._settings.setValue("processing/task", task)
@@ -1024,11 +1198,29 @@ class App(QMainWindow):
         self._update_language_hint()
 
     def closeEvent(self, event) -> None:
+        if self.running:
+            reply = QMessageBox.question(
+                self, "任务正在运行", "取消当前任务并关闭窗口？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                self._close_when_finished = True
+                self._cancel()
+            event.ignore()
+            return
+        if self._review_window is not None and not self._review_window.resolve_unsaved():
+            event.ignore()
+            return
         task = self.task_combo.currentData()
         self._settings.setValue(f"processing/{task}", {
             "model": self.model_combo.currentData(), "audio_source": self.audio_source_combo.currentData(),
             "vad_checked": self.no_vad_cb.isChecked(), "language": self.language_combo.currentData(),
         })
+        self.poster.timer.stop()
+        if self.poster.job.state() != self.poster.job.ProcessState.NotRunning:
+            self.poster.job.kill()
+            self.poster.job.waitForFinished(1000)
         super().closeEvent(event)
 
     def _build_log_panel(self) -> QWidget:
@@ -1047,6 +1239,9 @@ class App(QMainWindow):
         clear_btn.clicked.connect(self._clear_log)
         header.addWidget(title)
         header.addStretch()
+        self.open_logs_btn = QPushButton("打开日志目录", objectName="quietButton")
+        self.open_logs_btn.clicked.connect(self._open_log_directory)
+        header.addWidget(self.open_logs_btn)
         header.addWidget(clear_btn)
         layout.addLayout(header)
 
@@ -1058,10 +1253,8 @@ class App(QMainWindow):
         layout.addWidget(self.log_text, 1)
         return panel
 
-    def _on_theme_selected(self) -> None:
-        if not hasattr(self, "theme_combo"):
-            return
-        self._theme_mode = self.theme_combo.currentData() or "system"
+    def _on_theme_selected(self, mode) -> None:
+        self._theme_mode = mode
         self._settings.setValue("appearance/theme", self._theme_mode)
         self._apply_theme()
 
@@ -1093,138 +1286,12 @@ class App(QMainWindow):
         palette.setColor(QPalette.ColorRole.Highlight, QColor(colors["selection"]))
         palette.setColor(QPalette.ColorRole.HighlightedText, QColor(colors["text"]))
         application.setPalette(palette)
-        application.setStyleSheet(self._style_sheet(colors))
-
-    @staticmethod
-    def _style_sheet(c: dict[str, str]) -> str:
-        return f"""
-            * {{
-                font-family: "Microsoft YaHei UI", "Segoe UI";
-                font-size: 13px;
-                color: {c['text']};
-            }}
-            QMainWindow, QWidget#central, QScrollArea#formScroll,
-            QScrollArea#formScroll > QWidget > QWidget {{
-                background: {c['window']};
-            }}
-            QFrame#header, QFrame#footer {{
-                background: {c['surface']};
-                border: 0;
-            }}
-            QFrame#header {{ border-bottom: 1px solid {c['border']}; }}
-            QFrame#footer {{ border-top: 1px solid {c['border']}; }}
-            QLabel#appTitle {{ font-size: 20px; font-weight: 650; }}
-            QLabel#sectionTitle, QLabel#dropTitle {{ font-weight: 650; }}
-            QLabel#mutedLabel, QLabel#fieldLabel {{ color: {c['muted']}; }}
-            QLabel#statusLabel {{ font-weight: 600; }}
-            QLabel#statusLabel[kind="success"] {{ color: {c['success']}; }}
-            QLabel#statusLabel[kind="warning"] {{ color: {c['warning']}; }}
-            QLabel#statusLabel[kind="error"] {{ color: {c['error']}; }}
-            QFrame#card {{
-                background: {c['surface']};
-                border: 1px solid {c['border']};
-                border-radius: 9px;
-            }}
-            QFrame#dropArea {{
-                background: {c['surface_alt']};
-                border: 1px dashed {c['border']};
-                border-radius: 9px;
-            }}
-            QFrame#dropArea[dragActive="true"] {{
-                background: {c['accent_soft']};
-                border: 1px solid {c['accent']};
-            }}
-            QFrame#logPanel {{
-                background: {c['surface']};
-                border-top: 1px solid {c['border']};
-            }}
-            QLineEdit, QComboBox, QDoubleSpinBox, QPlainTextEdit {{
-                background: {c['surface_alt']};
-                border: 1px solid {c['border']};
-                border-radius: 6px;
-                padding: 7px 9px;
-                selection-background-color: {c['selection']};
-            }}
-            QLineEdit:focus, QComboBox:focus, QDoubleSpinBox:focus, QPlainTextEdit:focus {{
-                border-color: {c['accent']};
-            }}
-            QComboBox {{ padding-right: 24px; }}
-            QComboBox::drop-down {{ border: 0; width: 24px; }}
-            QComboBox QAbstractItemView {{
-                background: {c['surface']};
-                border: 1px solid {c['border']};
-                selection-background-color: {c['selection']};
-                outline: 0;
-            }}
-            QPlainTextEdit#logText {{
-                font-family: "Cascadia Mono", "Consolas";
-                font-size: 12px;
-                padding: 8px;
-            }}
-            QPushButton {{
-                background: {c['surface_alt']};
-                border: 1px solid {c['border']};
-                border-radius: 6px;
-                padding: 7px 13px;
-            }}
-            QPushButton:hover {{ border-color: {c['accent']}; }}
-            QPushButton:pressed {{ background: {c['accent_soft']}; }}
-            QPushButton:disabled {{ color: {c['muted']}; border-color: {c['border']}; }}
-            QPushButton#primaryButton {{
-                color: white;
-                background: {c['accent']};
-                border-color: {c['accent']};
-                font-weight: 650;
-                padding: 8px 18px;
-            }}
-            QPushButton#primaryButton:hover {{ background: {c['accent_hover']}; }}
-            QPushButton#quietButton {{
-                color: {c['muted']};
-                background: transparent;
-                border: 0;
-                padding: 4px 7px;
-            }}
-            QTabWidget::pane {{ border: 0; }}
-            QTabBar::tab {{
-                color: {c['muted']};
-                background: transparent;
-                border: 0;
-                border-bottom: 2px solid transparent;
-                padding: 8px 18px;
-                margin-right: 4px;
-            }}
-            QTabBar::tab:selected {{
-                color: {c['text']};
-                border-bottom-color: {c['accent']};
-                font-weight: 650;
-            }}
-            QCheckBox {{ spacing: 7px; }}
-            QCheckBox::indicator {{ width: 16px; height: 16px; }}
-            QCheckBox::indicator:unchecked {{
-                background: {c['surface_alt']};
-                border: 1px solid {c['border']};
-                border-radius: 3px;
-            }}
-            QCheckBox::indicator:checked {{
-                background: {c['accent']};
-                border: 1px solid {c['accent']};
-                border-radius: 3px;
-            }}
-            QProgressBar {{
-                background: {c['border']};
-                border: 0;
-                border-radius: 3px;
-            }}
-            QProgressBar::chunk {{ background: {c['accent']}; border-radius: 3px; }}
-            QSplitter::handle {{ background: {c['border']}; height: 1px; }}
-            QScrollBar:vertical {{
-                background: transparent; width: 10px; margin: 1px;
-            }}
-            QScrollBar::handle:vertical {{
-                background: {c['border']}; min-height: 28px; border-radius: 4px;
-            }}
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
-        """
+        application.setProperty("studioTheme", self._effective_theme())
+        application.setStyleSheet(style(colors))
+        for button in self.findChildren(QPushButton):
+            if name := button.property("glyph"):
+                decorate(button, name, button.property("stroke"))
+        self.poster.update()
 
     def _browse_video(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -1264,18 +1331,15 @@ class App(QMainWindow):
             self._append_log("未找到支持的视频或歌词文件")
 
     def _on_video_selected(self, path: Path) -> None:
-        self.output_edit.setText(str(path.parent / f"{path.stem}_subtitled{path.suffix}"))
-        candidate = path.with_suffix(".txt")
-        if candidate.exists() and not self.lyrics_edit.text().strip():
-            self.lyrics_edit.setText(str(candidate))
+        self.output_edit.setText(str(_default_output(path)))
+        if not self.lyrics_edit.text().strip():
+            for suffix in (".txt", ".lrc"):
+                candidate = path.with_suffix(suffix)
+                if candidate.is_file():
+                    self.lyrics_edit.setText(str(candidate))
+                    break
 
-    def _start(self) -> None:
-        if self.running:
-            return
-        if not SYNC_SCRIPT.exists():
-            messagebox.showerror("缺少核心脚本", f"未找到：\n{SYNC_SCRIPT}")
-            return
-
+    def _collect_config(self) -> dict:
         mode = "single" if self.mode_tabs.currentIndex() == 0 else "batch"
         speech = self.task_combo.currentData() == "speech"
         config = {
@@ -1290,96 +1354,446 @@ class App(QMainWindow):
             "ocr_assist": self.ocr_assist_cb.isChecked() and self.model_combo.currentData() != LYRIC_MODEL and not speech,
             "subtitle_font": self.subtitle_font_combo.currentData(),
             "subtitle_size": self.subtitle_size_spin.value(),
+            "project_options": {},
         }
+        if not speech and config["model"] == LYRIC_MODEL:
+            if self.experimental_action.isChecked():
+                config["project_options"]["experimental"] = True
+        if not speech and self.allow_partial_action.isChecked():
+            config["project_options"]["allow_partial"] = True
 
         if mode == "single":
             video = self.video_edit.text().strip()
             lyrics = self.lyrics_edit.text().strip()
             if not video:
-                messagebox.showwarning("缺少视频", "请选择视频文件。")
-                return
+                raise ValueError("请选择视频文件。")
             if not Path(video).is_file():
-                messagebox.showwarning("视频不存在", video)
-                return
+                raise ValueError(f"视频不存在：{video}")
             if not speech and not lyrics:
-                messagebox.showwarning("缺少歌词", "请选择歌词文件。")
-                return
+                raise ValueError("请选择歌词文件。")
             if not speech and not Path(lyrics).is_file():
-                messagebox.showwarning("歌词不存在", lyrics)
-                return
+                raise ValueError(f"歌词不存在：{lyrics}")
+            plan = plan_output(video, self.output_edit.text().strip() or None, no_burn=config["no_burn"])
             config.update(
-                video=video,
-                lyrics=lyrics,
-                output=self.output_edit.text().strip(),
+                video=str(Path(video).resolve()),
+                lyrics=str(Path(lyrics).resolve()) if lyrics else "",
+                output=str(plan.video),
+                report=str(plan.report),
             )
         else:
             video_dir = self.video_dir_edit.text().strip()
             lyrics_dir = self.lyrics_dir_edit.text().strip()
             if not video_dir or not Path(video_dir).is_dir():
-                messagebox.showwarning("视频目录无效", "请选择包含视频的目录。")
-                return
+                raise ValueError("请选择包含视频的目录。")
             if not speech and (not lyrics_dir or not Path(lyrics_dir).is_dir()):
-                messagebox.showwarning("歌词目录无效", "请选择包含歌词的目录。")
-                return
+                raise ValueError("请选择包含歌词的目录。")
             config.update(
                 video_dir=video_dir,
                 lyrics_dir=lyrics_dir,
                 output_dir=self.output_dir_edit.text().strip(),
             )
+        return config
 
+    def _start(self) -> None:
+        if self.running:
+            return
+        if self._review_window is not None and not self._review_window.resolve_unsaved():
+            return
+        try:
+            config = self._collect_config()
+        except ValueError as error:
+            messagebox.showwarning("检查输入", str(error))
+            return
+        self._start_processing(config)
+
+    def _show_review(self) -> None:
+        if self.running:
+            return
+        from review_project import import_srt, open_project, save_project
+
+        try:
+            config = self._collect_config()
+            if self._review_window is not None and not self._review_window.resolve_unsaved():
+                return
+            config["report"] = str(_review_report_path(config))
+            project = open_project(config["lyrics"], config["output"], report_path=config["report"])
+        except (OSError, ValueError) as error:
+            DetailsDialog("歌词检查", "请核对歌词文件。", str(error), self).exec()
+            return
+        if self._review_window is not None:
+            self._review_window.close()
+            self._review_window.deleteLater()
+        self._review_window = ReviewDialog(
+            project, config,
+            {
+                "save": lambda updated, cfg: save_project(updated, cfg["output"]),
+                "import": import_srt,
+                "readings": self._read_project_readings,
+                "export": self._export_project,
+            },
+            parent=self,
+        )
+        self._review_window.show()
+
+    def _open_report(self):
+        try:
+            if self.mode_tabs.currentIndex() == 1:
+                row = self.queue.currentItem()
+                if row is None:
+                    raise ValueError("请先在批量列表中选中一个视频。")
+                video = row.data(0, Qt.UserRole)
+                output = next((p.video for v, p in batch_plans(
+                    self.video_dir_edit.text(), self.output_dir_edit.text() or None) if v == Path(video)), None)
+                if output is None:
+                    raise ValueError("找不到所选视频的输出位置。")
+            else:
+                video = self.video_edit.text().strip()
+                output = self.output_edit.text().strip()
+                if not video and not output:
+                    raise ValueError("请先选择视频或输出文件。")
+                output = output or _default_output(Path(video))
+            plan = plan_output(video, output, no_burn=True)
+            path = plan.current_report(video)
+            if not path.is_file():
+                raise ValueError("当前输出还没有对齐报告。")
+            title = "当前对齐报告" + ("（草稿）" if plan.is_draft(path) else "")
+            dialog = DetailsDialog(title, str(path), path.read_text(encoding="utf-8-sig"), self)
+            dialog.setAttribute(Qt.WA_DeleteOnClose)
+            dialog.show()
+        except (ValueError, OSError) as error:
+            messagebox.showwarning("对齐报告", str(error))
+
+    def _read_project_readings(self, dialog: ReviewDialog) -> None:
+        if self.running or not dialog.resolve_unsaved():
+            return
+        config = dict(dialog.config, operation="readings")
+        dialog.read_toggle.setChecked(True)
+        self._start_auxiliary(config, "查看读音", dialog.install_project)
+
+    def _export_project(self, dialog: ReviewDialog) -> None:
+        if self.running or not dialog.resolve_unsaved():
+            return
+        config = dict(dialog.config, refresh=False)
+        options = dict(config["project_options"], baseline_report=config["report"],
+                       experimental=dialog.project.get("experimental", False))
+        config["project_options"] = options
+        if self.task_combo.currentData() == "lyrics":
+            config.update(subtitle_font=self.subtitle_font_combo.currentData(),
+                          subtitle_size=self.subtitle_size_spin.value(), no_burn=self.no_burn_cb.isChecked())
+        self._start_processing(config, lambda _data: self._reload_review(dialog))
+
+    def _reload_review(self, dialog: ReviewDialog) -> None:
+        from review_project import open_project
+
+        try:
+            dialog.config["report"] = str(_review_report_path(dialog.config))
+            dialog.install_project(open_project(dialog.config["lyrics"], dialog.config["output"],
+                                                report_path=dialog.config["report"]))
+            dialog.feedback.setText("已重新导出" if not dialog.project.get("warnings") else "已更新校对结果")
+        except (ValueError, OSError) as error:
+            self._display_message("warning", "校对数据未加载", str(error))
+
+    def _show_environment(self) -> None:
+        speech = self.task_combo.currentData() == "speech"
+        model = self.model_combo.currentData()
+        route = "speech" if speech else "align" if model == LYRIC_MODEL else "whisperx"
+        config = dict(
+            operation="doctor", mode="single", model=model, route=route,
+            task="speech" if speech else "lyrics",
+            audio_source="original" if speech else self.audio_source_combo.currentData(),
+            ocr_assist=self.ocr_assist_cb.isChecked() and route == "whisperx",
+        )
+        self._start_auxiliary(config, "检查运行环境", self._show_environment_details)
+
+    def _show_environment_details(self, data: dict) -> None:
+        dialog = DetailsDialog("运行环境检查", "", str(data["text"]), self)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.show()
+
+    def _start_auxiliary(self, config: dict, status: str, callback) -> None:
+        if self.running:
+            return
+        self._begin_task(status, callback)
+        threading.Thread(target=self._prepare_and_run, args=(config,), daemon=True).start()
+
+    def _show_cache(self) -> None:
+        from review_project import cache_info, clear_cache
+
+        try:
+            info = cache_info()
+            size = f"{info['bytes'] / 1024 ** 2:,.1f} MiB"
+            limit = f"{info['limit'] / 1024 ** 3:,.1f} GiB"
+            dialog = QMessageBox(self)
+            dialog.setWindowTitle("管理缓存")
+            dialog.setText(f"对齐缓存占用 {size}，上限 {limit}。")
+            dialog.setInformativeText(str(info["path"]))
+            dialog.addButton(QMessageBox.StandardButton.Close)
+            clear = dialog.addButton("清理缓存", QMessageBox.ButtonRole.DestructiveRole)
+            clear.setEnabled(bool(info["bytes"]))
+            dialog.exec()
+            if dialog.clickedButton() is clear:
+                released = clear_cache()
+                QMessageBox.information(self, "缓存已清理", f"已释放 {released / 1024 ** 2:,.1f} MiB。")
+        except (OSError, ValueError) as error:
+            self._display_message("error", "无法管理缓存", str(error))
+
+    def _clear_result(self, *_):
+        self.open_output.hide()
+        self.open_folder.hide()
+        if not self.running:
+            self._apply_status("准备就绪", "idle")
+            self.elapsed_label.clear()
+            self.stages.hide()
+            self.progress_bar.hide()
+
+    def _populate_queue(self, folder):
+        self.queue.clear()
+        self.queue_rows.clear()
+        self.queue_times.clear()
+        if not folder.strip():
+            return
+        try:
+            for path, _ in batch_plans(folder):
+                self._queue_row(str(path))
+        except OSError:
+            return
+
+    def _queue_row(self, path):
+        key = Path(path).absolute()
+        if key not in self.queue_rows:
+            row = QTreeWidgetItem(self.queue, [key.name, "等待处理", "—"])
+            row.setData(0, Qt.UserRole, str(key))
+            row.setToolTip(0, str(key))
+            self.queue_rows[key] = row
+        return self.queue_rows[key]
+
+    def _queue_result(self, item):
+        if not item.get("input"):
+            return
+        key = Path(item["input"]).absolute()
+        row = self._queue_row(key)
+        label = {"success":"已完成", "draft":"草稿", "skipped":"已跳过", "failed":"失败",
+                 "cancelled":"已取消"}.get(item.get("status"), "已结束")
+        reason = item.get("message") or ""
+        row.setText(1, label + (" · " + reason if reason else ""))
+        row.setToolTip(1, _item_details([item]))
+        if key in self.queue_times:
+            row.setText(2, f"{time.monotonic()-self.queue_times.pop(key):.1f} s")
+
+    def _show_output(self, item, context):
+        if item.get("status") not in ("success", "draft"):
+            return
+        outputs = item.get("outputs", {})
+        video = outputs.get("video")
+        path = video or outputs.get("srt")
+        if not path or not Path(path).is_file():
+            return
+        self.open_output.setText("打开视频" if video else "打开 SRT")
+        for button, target in ((self.open_output, path), (self.open_folder, Path(path).parent)):
+            button.setProperty("path", str(Path(target).absolute()))
+            button.show()
+        if context["status"] == "completed" and outputs.get("report") and context.get("lyrics"):
+            from review_project import open_project
+            try:
+                project = open_project(context["lyrics"], context["output"], report_path=outputs["report"])
+                rows = project["rows"]
+                if any(r.get("acoustic") for r in rows):
+                    alerts = sum(r["risk"] >= 2 for r in rows)
+                    self.status_label.setText(f"已完成  ·  {len(rows)} 句  ·  {alerts} 句待检查")
+            except (OSError, ValueError, KeyError) as error:
+                self._append_log(str(error))
+
+    def _receive_result(self, event: dict) -> None:
+        data, context = event["data"], event["context"]
+        if self._close_when_finished:
+            return
+        callback = self._active_result_callback
+        if context["operation"] == "process":
+            if context.get("mode") == "batch" and data.get("items"):
+                self._last_batch_config = context.get("batch_config")
+                self._last_batch_results = None
+                if any(item["status"] in {"failed", "cancelled"} for item in data["items"]):
+                    path = Path(context["run_log_path"]).with_suffix(".retry.json")
+                    try:
+                        _write_json(path, data)
+                    except OSError as error:
+                        self._append_log(f"未保存重试清单：{error}")
+                    else:
+                        self._last_batch_results = path
+                self.retry_action.setEnabled(self._last_batch_results is not None)
+            if context["mode"] == "batch":
+                for item in data.get("items", []):
+                    self._queue_result(item)
+            elif data.get("items"):
+                self._show_output(data["items"][0], context)
+            self._last_result_details = _item_details(data.get("items", []))
+            self.results_action.setEnabled(bool(self._last_result_details))
+            if self._last_result_details and context["mode"] != "batch" and context["status"] != "completed":
+                self._show_task_results()
+            if callback and context["status"] in {"completed", "draft"} and data.get("items"):
+                callback(data)
+        elif callback and context["status"] == "completed":
+            callback(data)
+
+    def _show_task_results(self) -> None:
+        details = getattr(self, "_last_result_details", "")
+        if details:
+            dialog = DetailsDialog("本次处理结果", "", details, self)
+            dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            dialog.show()
+
+    def _retry_failed(self) -> None:
+        if self.running or not self._last_batch_config or not self._last_batch_results:
+            return
+        config = dict(self._last_batch_config, retry_results=str(self._last_batch_results))
+        self._start_processing(config)
+
+    def _cancel(self) -> None:
+        if not self.running or self._cancel_requested.is_set():
+            return
+        with self._process_lock:
+            self._cancel_requested.set()
+            process = self._process
+            if self._cancel_path is not None:
+                try:
+                    self._cancel_path.touch()
+                except OSError as error:
+                    self._append_log(f"无法写入取消信号：{error}")
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.setText("正在取消…")
+        self._apply_status("正在取消", "warning")
+        if process is not None:
+            wait_ms = 8000 if self._cancel_path is not None else 0
+            QTimer.singleShot(wait_ms, lambda: self._stop_process(process))
+
+    def _stop_process(self, process) -> None:
+        def stop_tree():
+            with self._process_lock:
+                current = self._process is process and process.poll() is None
+            if not current:
+                return
+            try:
+                if sys.platform == "win32":
+                    taskkill = Path(os.environ.get("SystemRoot", "C:/Windows")) / "System32" / "taskkill.exe"
+                    result = subprocess.run(
+                        [str(taskkill), "/PID", str(process.pid), "/T", "/F"],
+                        capture_output=True, timeout=5, creationflags=_creation_flags(),
+                    )
+                    if result.returncode and process.poll() is None:
+                        process.kill()
+                else:
+                    os.killpg(process.pid, signal.SIGKILL)
+            except (OSError, subprocess.TimeoutExpired):
+                if process.poll() is None:
+                    process.kill()
+
+        threading.Thread(target=stop_tree, daemon=True).start()
+
+    def _start_processing(self, config: dict, callback=None) -> None:
+        if config["mode"] == "batch" and not config.get("retry_results"):
+            self._populate_queue(config["video_dir"])
+        self._begin_task("检查运行环境", callback)
+        self._append_log("开始处理")
+        threading.Thread(target=self._prepare_and_run, args=(config,), daemon=True).start()
+
+    def _begin_task(self, status: str, callback=None) -> None:
+        self._cancel_requested.clear()
+        self._cancel_path = None
+        self._active_result_callback = callback
         self.running = True
         self._apply_running_state(True)
-        self.progress_bar.setValue(2)
-        self._apply_status("检查运行环境", "working")
-        self._append_log("开始处理")
+        self._clear_result()
+        self.stages.clear()
+        self.stages.hide()
+        self._phase_names.clear()
+        self._stage_file = None
+        self.progress_bar.show()
+        self.progress_bar.setRange(0, 0)
+        self._apply_status(status, "working")
         self._started_monotonic = time.monotonic()
         self.elapsed_label.setText("已运行 00:00")
         self._elapsed_timer.start()
 
-        threading.Thread(
-            target=self._prepare_and_run,
-            args=(config,),
-            daemon=True,
-        ).start()
-
     def _prepare_and_run(self, config: dict) -> None:
         required_modules = _required_modules(config)
-
+        operation = config.get("operation", "process")
+        context = self._new_context(config, required_modules)
+        run_id = context["run_id"]
         try:
-            selected_python, python_probes = _find_python(required_modules)
-        except RuntimeError as error:
-            LOG_DIR.mkdir(parents=True, exist_ok=True)
-            timestamp = datetime.now().astimezone().isoformat()
-            LATEST_LOG.write_text(
-                f"[{timestamp}] Python 环境检查失败\n{error}\n",
-                encoding="utf-8",
-            )
-            _write_json(
-                LATEST_DIAGNOSTIC,
-                {
-                    "started_at": timestamp,
-                    "status": "preflight_failed",
-                    "model": config["model"],
-                    "required_modules": sorted(required_modules),
-                    "error": str(error),
-                    "log_path": str(LATEST_LOG),
-                },
-            )
-            self._log(f"错误：运行环境检查失败\n{error}\n")
-            self._set_status("运行环境不可用", "error")
-            self._show_message("error", "运行环境不可用", str(error))
-            self._processing_finished()
+            script, source = _backend_script()
+            context.update(backend_script=str(script), backend_source=source)
+            if not script.is_file():
+                raise ValueError(f"未找到后端脚本：{script}")
+            if operation == "readings":
+                selected, probes = _find_alignment_python()
+            elif operation == "doctor":
+                selected, probes = _find_diagnostic_python(config["route"], required_modules)
+            else:
+                selected, probes = _find_python(required_modules)
+            context.update(selected_python=selected, python_candidates=probes)
+            context["job_results"] = str(LOG_DIR / f"run-{run_id}.result.json")
+            config = dict(config, backend_script=script)
+            if operation == "process":
+                config["job_results"] = context["job_results"]
+                config["cancel_file"] = LOG_DIR / f"run-{run_id}.cancel"
+                self._cancel_path = config["cancel_file"]
+                if config.get("project_options"):
+                    options_path = LOG_DIR / f"run-{run_id}.options.json"
+                    _write_json(options_path, config["project_options"])
+                    config["project_options_path"] = options_path
+                cmd = _build_processing_command(selected["path"], config)
+            else:
+                review_script = script.with_name("review_project.py")
+                if not review_script.is_file():
+                    raise ValueError(f"未找到辅助脚本：{review_script}")
+                cmd = [selected["path"], "-X", "utf8", "-u", str(review_script), operation]
+                if operation == "readings":
+                    cmd += ["--lyrics", config["lyrics"], "--output", config["output"]]
+                    if config.get("report"):
+                        cmd += ["--report", config["report"]]
+                else:
+                    cmd += ["--route", config["route"]]
+                cmd += ["--result", context["job_results"]]
+            if self._cancel_requested.is_set():
+                self._finish_preflight(context, "cancelled", "任务已取消")
+                return
+        except (RuntimeError, ValueError, OSError) as error:
+            self._finish_preflight(context, "preflight_failed", str(error))
             return
 
-        python_exe = selected_python["path"]
-        cmd = _build_processing_command(python_exe, config)
+        context["command"] = cmd
+        self._run_cmd(cmd, context)
 
-        run_id = datetime.now().strftime("%Y%m%d-%H%M%S")
-        context = {
+    def _finish_preflight(self, context: dict, status: str, detail: str) -> None:
+        context.update(status=status, exit_code=None, error=detail,
+                       finished_at=datetime.now().astimezone().isoformat())
+        run_log_path = Path(context["run_log_path"])
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            for path in (run_log_path, LATEST_LOG):
+                path.write_text(detail + "\n", encoding="utf-8")
+            _write_json(LATEST_DIAGNOSTIC, context)
+            _write_json(run_log_path.with_suffix(".json"), context)
+        except OSError as error:
+            self._log(f"无法保存诊断记录：{error}\n")
+        finally:
+            self._log(detail + "\n")
+            if status == "cancelled":
+                self._set_status("已取消", "warning")
+            else:
+                self._set_status("运行检查失败", "error")
+                self._show_message("error", "运行检查失败", detail)
+            self._processing_finished()
+
+    def _new_context(self, config: dict, required_modules: set[str]) -> dict:
+        run_id = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        return {
             "run_id": run_id,
+            "lyrics": config.get("lyrics"), "output": config.get("output"),
             "started_at": datetime.now().astimezone().isoformat(),
             "status": "starting",
             "mode": config["mode"],
+            "operation": config.get("operation", "process"),
             "task": config.get("task", "lyrics"),
             "language": config.get("language", "ja"),
             "audio_source": config["audio_source"],
@@ -1388,21 +1802,23 @@ class App(QMainWindow):
             "subtitle_font": config.get("subtitle_font", DEFAULT_FONT),
             "subtitle_size": config.get("subtitle_size"),
             "required_modules": sorted(required_modules),
-            "selected_python": selected_python,
-            "python_candidates": python_probes,
-            "command": cmd,
+            "batch_config": config if config["mode"] == "batch" else None,
             "log_path": str(LATEST_LOG),
             "run_log_path": str(LOG_DIR / f"run-{run_id}.log"),
         }
-        self._run_cmd(cmd, context)
 
     def _run_cmd(self, cmd: list[str], run_context: dict) -> None:
         no_burn = "--no-burn" in cmd
-        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        operation = run_context.get("operation", "process")
+        result_path = run_context.get("job_results")
         run_log_path = Path(run_context["run_log_path"])
         exit_code = None
         status = "failed"
         failure_detail = ""
+        items = []
+        result = {}
+        process_lock = getattr(self, "_process_lock", threading.Lock())
+        cancel_requested = getattr(self, "_cancel_requested", threading.Event())
 
         def update_diagnostics(**changes) -> None:
             run_context.update(changes)
@@ -1410,24 +1826,23 @@ class App(QMainWindow):
             _write_json(run_log_path.with_suffix(".json"), run_context)
 
         try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
             with (
                 open(LATEST_LOG, "w", encoding="utf-8") as latest_log,
                 open(run_log_path, "w", encoding="utf-8") as run_log,
             ):
-                emit_lock = threading.Lock()
-
                 def emit(text: str) -> None:
-                    with emit_lock:
-                        latest_log.write(text)
-                        latest_log.flush()
-                        run_log.write(text)
-                        run_log.flush()
-                        self._log(text)
+                    latest_log.write(text)
+                    latest_log.flush()
+                    run_log.write(text)
+                    run_log.flush()
+                    self._log(text)
 
                 header = (
                     f"运行时间: {run_context['started_at']}\n"
                     f"Python: {run_context['selected_python']['path']}\n"
                     f"Python 来源: {run_context['selected_python']['source']}\n"
+                    f"后端: {run_context.get('backend_source', '')} {run_context.get('backend_script', '')}\n"
                     f"识别模型: {run_context['model']}\n"
                     f"识别音源: {run_context['audio_source']}\n"
                     f"画面歌词辅助: {'是' if run_context.get('ocr_assist') else '否'}\n"
@@ -1437,39 +1852,60 @@ class App(QMainWindow):
                 emit(header)
                 update_diagnostics(status="running")
 
-                process = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
-                    creationflags=_creation_flags(),
-                )
+                with process_lock:
+                    if cancel_requested.is_set():
+                        status = "cancelled"
+                        self._set_status("已取消", "warning")
+                        return
+                    process = subprocess.Popen(
+                        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        text=True, encoding="utf-8", errors="replace", bufsize=1,
+                        creationflags=_creation_flags(), start_new_session=sys.platform != "win32",
+                    )
+                    self._process = process
                 if process.stdout is not None:
                     with process.stdout:
                         for line in process.stdout:
                             if re.match(r"^\w*(?:Error|Exception):", line.strip()):
                                 failure_detail = line.strip()
+                            event = _event_from_line(line)
+                            if event and event.get("type") == "item_result":
+                                items.append(event["result"])
+                            elif event and event.get("type") == "batch_result":
+                                result = event["result"]
+                            elif event and event.get("type") == "stage":
+                                update_diagnostics(last_stage=event)
                             emit(line)
                 exit_code = process.wait()
 
-                if exit_code == 0:
-                    status = "completed"
-                    emit("\n处理完成\n")
-                    self._set_status("处理完成", "success")
-                    message = "SRT 和对轴报告已生成。" if no_burn else "字幕视频已生成。"
-                    self._show_message("info", "处理完成", message)
-                else:
-                    status = "failed"
-                    emit(f"\n错误：处理程序退出，返回码 {exit_code}\n")
-                    self._set_status("处理失败", "error")
-                    self._show_message(
-                        "error",
-                        "处理失败",
-                        failure_detail or f"处理程序退出，返回码 {exit_code}。",
+                if result_path and Path(result_path).is_file():
+                    result = json.loads(Path(result_path).read_text(encoding="utf-8-sig"))
+                cancelled = cancel_requested.is_set() and exit_code != 0
+                if operation == "process":
+                    if "items" in result:
+                        items = result["items"]
+                    elif "status" in result:
+                        items = [result]
+                    items = [_validated_item(item, no_burn) for item in items]
+                    result = dict(result, items=items)
+                    status, text, kind = _summarize_result(
+                        items, exit_code, cancelled=cancelled, strict=bool(result_path),
+                        batch=run_context["mode"] == "batch",
                     )
+                elif cancelled or exit_code == 130:
+                    status, text, kind = "cancelled", "已取消", "warning"
+                elif exit_code == 0 and result:
+                    status, text, kind = ("completed", "歌词读音检查完成", "success") if operation == "readings" else (
+                        "completed", "环境检查完成", "success" if result.get("ok") else "warning")
+                else:
+                    status, text, kind = "failed", "检查失败", "error"
+                emit(f"\n{text}（退出码 {exit_code}）\n")
+                self._set_status(text, kind)
+                if kind == "error" and not items:
+                    self._show_message("error", text, result.get("message") or
+                                       failure_detail or f"返回码 {exit_code}。\n日志：{run_log_path}")
+                if not result_path and status == "completed":
+                    self._show_message("info", text, "处理程序已退出。")
         except Exception as error:
             status = "launch_failed"
             error_text = f"\n错误：无法启动处理程序：{error}\n"
@@ -1485,13 +1921,20 @@ class App(QMainWindow):
             self._set_status("无法启动", "error")
             self._show_message("error", "无法启动", str(error))
         finally:
+            with process_lock:
+                self._process = None
             try:
                 update_diagnostics(
                     status=status,
                     exit_code=exit_code,
+                    result=result,
                     finished_at=datetime.now().astimezone().isoformat(),
                 )
+            except OSError as error:
+                self._log(f"无法保存诊断记录：{error}\n")
             finally:
+                if hasattr(self, "_signals"):
+                    self._signals.result.emit({"data": result, "context": run_context})
                 self._processing_finished()
 
     def _log(self, text: str) -> None:
@@ -1504,31 +1947,72 @@ class App(QMainWindow):
         self._signals.message.emit(kind, title, text)
 
     def _processing_finished(self) -> None:
-        self.running = False
+        try:
+            _trim_task_logs(LOG_DIR, self._last_batch_results)
+        except OSError as error:
+            self._log(f"未能整理旧日志：{error}\n")
         self._signals.runningChanged.emit(False)
 
     def _receive_process_output(self, text: str) -> None:
         for line in text.splitlines():
+            if event := _event_from_line(line):
+                self._receive_stage_event(event)
+                continue
             event = parse_runtime_line(line)
             if event is None:
                 continue
+            if self._cancel_requested.is_set() and event["kind"] != "log":
+                continue
             if event["kind"] == "stage":
-                self.progress_bar.setValue(event["progress"])
+                self.progress_bar.setRange(0, event["total"])
+                self.progress_bar.setValue(event["stage"])
                 self._apply_status(event["message"], "working")
                 self._append_log(event["message"])
             elif event["kind"] == "recognition":
                 self._apply_status(f"语音识别 · {event['count']} 个片段", "working")
             elif event["kind"] == "ocr_progress":
-                self.progress_bar.setValue(event["progress"])
+                self.progress_bar.setRange(0, event["total"])
+                self.progress_bar.setValue(event["count"])
                 self._apply_status(
                     f"扫描画面歌词 · {event['count']}/{event['total']}",
                     "working",
                 )
             elif event["kind"] in {"lyric_progress", "speech_progress"}:
-                self.progress_bar.setValue(event["progress"])
+                self.progress_bar.setRange(0, event["total"])
+                self.progress_bar.setValue(event["count"])
                 self._apply_status(f"{event['phase']} · {event['count']}/{event['total']}", "working")
             elif event["kind"] == "log":
                 self._append_log(event["message"])
+
+    def _receive_stage_event(self, event: dict) -> None:
+        if event.get("type") == "stage":
+            label = event.get("label")
+            if label and not self._cancel_requested.is_set():
+                self._apply_status(label, "working")
+                path = event.get("input")
+                if path != self._stage_file:
+                    self._stage_file = path
+                    self._phase_names.clear()
+                if path and self.mode_tabs.currentIndex() == 1:
+                    row = self._queue_row(path)
+                    self.queue_times.setdefault(Path(path).absolute(), time.monotonic())
+                    row.setText(1, label)
+                    self.queue.scrollToItem(row)
+                if not self._phase_names or self._phase_names[-1] != label:
+                    self._phase_names.append(label)
+                trail = "     ›     ".join(self._phase_names[-4:])
+                self.stages.setText(self.fontMetrics().elidedText(trail, Qt.ElideLeft, self.width()-70))
+                self.stages.show()
+                current, total = event.get("current"), event.get("total")
+                if total and current is not None:
+                    self.progress_bar.setRange(0, total)
+                    self.progress_bar.setValue(current)
+                else:
+                    self.progress_bar.setRange(0, 0)
+        elif event.get("type") == "item_result":
+            if self.mode_tabs.currentIndex() == 1:
+                self._queue_result(event["result"])
+            self._append_log(_item_details([event["result"]]))
 
     def _append_log(self, message: str) -> None:
         timestamp = datetime.now().strftime("%H:%M")
@@ -1544,13 +2028,20 @@ class App(QMainWindow):
         self.status_label.setProperty("kind", kind)
         self.status_label.style().unpolish(self.status_label)
         self.status_label.style().polish(self.status_label)
-        if kind == "success":
-            self.progress_bar.setValue(100)
+        if kind != "working":
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(100 if kind == "success" else 0)
+            self.stages.hide()
+            if kind == "error":
+                self.log_toggle.setChecked(True)
 
     def _apply_running_state(self, running: bool) -> None:
+        self.running = running
         self.start_btn.setEnabled(not running)
         self.start_btn.setText("处理中" if running else "开始处理")
-        self.mode_tabs.setEnabled(not running)
+        self.mode_tabs.tabBar().setEnabled(not running)
+        self.mode_tabs.widget(0).setEnabled(not running)
+        self.video_dir_edit.parentWidget().setEnabled(not running)
         self.task_combo.setEnabled(not running)
         self.language_combo.setEnabled(not running)
         self.audio_source_combo.setEnabled(not running)
@@ -1559,12 +2050,25 @@ class App(QMainWindow):
         self.refresh_cb.setEnabled(not running)
         self.ocr_assist_cb.setEnabled(not running)
         self.no_vad_cb.setEnabled(not running)
+        self.tools_btn.setEnabled(not running)
+        self.cancel_btn.setVisible(running)
+        self.cancel_btn.setEnabled(running and not self._cancel_requested.is_set())
+        self.cancel_btn.setText("正在取消…" if self._cancel_requested.is_set() else "取消任务")
         self._update_engine_controls()
         self._update_subtitle_controls()
+        if self._review_window is not None:
+            self._review_window.set_busy(running)
         if not running:
             self._elapsed_timer.stop()
+            self.elapsed_label.setText(self.elapsed_label.text().replace("已运行", "耗时"))
+            self.progress_bar.hide()
+            self._active_result_callback = None
+            if self._close_when_finished:
+                QTimer.singleShot(0, self.close)
 
     def _display_message(self, kind: str, title: str, text: str) -> None:
+        if self._close_when_finished:
+            return
         if kind == "error":
             messagebox.showerror(title, text)
         elif kind == "warning":
@@ -1589,17 +2093,36 @@ class App(QMainWindow):
             subprocess.Popen(["xdg-open", str(LOG_DIR)])
 
 
-def main() -> int:
-    application = QApplication(sys.argv)
-    application.setApplicationName("Subtitle Sync")
-    application.setOrganizationName("SubtitleSync")
+def _configure_application(application: QApplication) -> None:
+    application.setWindowIcon(QIcon(str(APP_DIR / "assets" / "subtitle-sync.ico")))
     fusion = QStyleFactory.create("Fusion")
     if fusion is not None:
         application.setStyle(fusion)
-    application.setFont(QFont("Microsoft YaHei UI", 9))
+    family = "Microsoft YaHei UI"
+    if not QFontDatabase.hasFamily(family):
+        font_path = APP_DIR / "assets" / "fonts" / "noto-cjk" / "NotoSansCJK-Regular.ttc"
+        font_id = QFontDatabase.addApplicationFont(str(font_path))
+        families = QFontDatabase.applicationFontFamilies(font_id)
+        if "Noto Sans CJK SC" in families:
+            family = "Noto Sans CJK SC"
+        elif families:
+            family = families[0]
+    font = QFont(family, 9)
+    font.setFamilies(["Segoe UI", family])
+    application.setFont(font)
+
+
+def main() -> int:
+    application = QApplication(sys.argv)
+    application.setApplicationName("Subtitle Sync")
+    application.setApplicationVersion(VERSION)
+    application.setOrganizationName("SubtitleSync")
+    _configure_application(application)
     window = App()
     if "--smoke-test" in sys.argv:
         application.processEvents()
+        if window.windowIcon().pixmap(32, 32).isNull() or window.windowTitle() != f"Subtitle Sync {VERSION}":
+            return 1
         return 0
     window.show()
     return application.exec()

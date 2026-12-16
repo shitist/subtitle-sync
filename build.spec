@@ -2,33 +2,50 @@
 """PyInstaller spec：打包 PySide6 GUI，并附带可外置更新的核心脚本。"""
 
 import sys
+import json
 from pathlib import Path
 
 _project = Path(SPECPATH)  # SPECPATH = spec 文件所在目录
+sys.path.insert(0, str(_project))
+from backend_manifest import BACKEND_FILES, MANIFEST, VERSION, manifest
+from PyInstaller.utils.win32 import versioninfo as vi
+
+_icon = _project / "assets" / "subtitle-sync.ico"
+_version = tuple(map(int, VERSION.split("."))) + (0,)
+_info = vi.VSVersionInfo(
+    ffi=vi.FixedFileInfo(filevers=_version, prodvers=_version, flags=0, OS=0x40004, fileType=1),
+    kids=[
+        vi.StringFileInfo([vi.StringTable("040904B0", [
+            vi.StringStruct("FileDescription", f"Subtitle Sync {VERSION}"),
+            vi.StringStruct("FileVersion", VERSION),
+            vi.StringStruct("ProductName", "Subtitle Sync"),
+            vi.StringStruct("ProductVersion", VERSION),
+            vi.StringStruct("InternalName", "SubtitleSync"),
+            vi.StringStruct("OriginalFilename", f"SubtitleSync-v{VERSION}.exe"),
+        ])]),
+        vi.VarFileInfo([vi.VarStruct("Translation", [1033, 1200])]),
+    ],
+)
+
+_manifest = _project / "build" / MANIFEST
+_manifest.parent.mkdir(exist_ok=True)
+_manifest.write_text(json.dumps(manifest(_project), indent=2), encoding="utf-8")
 
 a = Analysis(
     [str(_project / "subtitle_sync_gui.py")],
     pathex=[str(_project)],
     binaries=[],
     datas=[
-        (str(_project / "subtitle_sync.py"), "."),
-        (str(_project / "asr_models.py"), "."),
-        (str(_project / "speech_catalog.py"), "."),
-        (str(_project / "speech_subtitles.py"), "."),
-        (str(_project / "mv_whisperx.py"), "."),
-        (str(_project / "subtitle_style.py"), "."),
-        (str(_project / "assets" / "fonts"), "assets/fonts"),
-        (str(_project / "assets" / "WHISPERX_LICENSE.txt"), "assets"),
-        (str(_project / "requirements.txt"), "."),
-        (str(_project / "requirements-align.txt"), "."),
-        (str(_project / "requirements-speech.txt"), "."),
-        *[(str(file), "lyric_alignment") for file in (_project / "lyric_alignment").glob("*.py")],
-        (str(_project / "THIRD_PARTY_NOTICES.md"), "."),
+        *[(str(_project / name), str(Path(name).parent)) for name in BACKEND_FILES],
+        (str(_manifest), "."),
+        (str(_icon), "assets"),
     ],
     hiddenimports=[
         "PySide6.QtCore",
         "PySide6.QtGui",
         "PySide6.QtWidgets",
+        "PySide6.QtMultimedia",
+        "PySide6.QtMultimediaWidgets",
     ],
     hookspath=[],
     hooksconfig={},
@@ -110,5 +127,6 @@ exe = EXE(
     upx_exclude=[],
     runtime_tmpdir=None,
     console=False,          # ★ 无控制台窗口
-    icon=None,
+    icon=str(_icon),
+    version=_info,
 )

@@ -16,7 +16,10 @@ FONT_DIR = Path(__file__).resolve().parent / "assets" / "fonts" / "noto-cjk"
 
 
 def font_settings(font: str = DEFAULT_FONT, size: float | None = None) -> tuple[str, float]:
-    preset = FONT_PRESETS[font]
+    try:
+        preset = FONT_PRESETS[font]
+    except KeyError as error:
+        raise ValueError(f"不支持的字幕字体: {font}") from error
     size = preset["size"] if size is None else float(size)
     if not math.isfinite(size) or not 6 <= size <= 96:
         raise ValueError("字幕字号须在 6 到 96 之间")

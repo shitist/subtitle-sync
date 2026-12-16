@@ -1,7 +1,14 @@
 import json
+import shutil
+import subprocess
 import tempfile
 import unittest
+from dataclasses import asdict
 from pathlib import Path
+from unittest.mock import patch
+
+import mv_whisperx
+import subtitle_sync as sync
 
 from subtitle_sync import (
     AlignmentItem,
@@ -517,31 +524,78 @@ class ArtifactTests(unittest.TestCase):
             {"1": "ocr_duration_outlier"},
         )
 
-    def test_cached_no_burn_flow_generates_reviewable_artifacts(self):
+    @staticmethod
+    def _write_complete_alignment_cache(video, output):
+        rows = [AlignmentItem(.1, .3, "第一行", source_text="一番目", status="whisperx"),
+                AlignmentItem(.4, .7, "第二行", source_text="二番目", status="whisperx")]
+        lyrics = [LyricLine("一番目", "第一行"), LyricLine("二番目", "第二行")]
+        metadata = _transcript_metadata(video, True, "vocals")
+        backend = {"metadata": mv_whisperx.metadata(metadata, lyrics), "items": [asdict(row) for row in rows],
+                   "aligned_lines": 2, "asr_anchor_lines": 0, "unresolved_lines": []}
+        save_alignment_report(rows, output.with_suffix(".alignment.json"), 55, whisperx_backend=backend)
+        return rows
+
+    def test_complete_alignment_cache_works_without_transcript_or_inference(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             video = root / "sample.mp4"
             lyrics = root / "sample.txt"
             output = root / "sample_subtitled.mp4"
-            cache = output.with_suffix(".whisper.json")
             video.write_bytes(b"test-video-fingerprint")
             lyrics.write_text("一番目|第一行\n二番目|第二行\n", encoding="utf-8")
-            segments = [segment_with_words([
-                WordTiming(1.0, 2.0, "一番目", 0.95),
-                WordTiming(3.0, 4.0, "二番目", 0.95),
-            ])]
-            metadata = _transcript_metadata(video, True, "vocals")
-            save_transcript_cache(cache, segments, metadata)
+            self._write_complete_alignment_cache(video, output)
+            with patch.object(sync, "extract_audio", side_effect=AssertionError("unexpected extraction")), \
+                 patch.object(sync, "transcribe_audio", side_effect=AssertionError("unexpected inference")), \
+                 patch.object(mv_whisperx, "align_lyrics", side_effect=AssertionError("unexpected alignment")):
+                result = process_single(video, lyrics, output, no_burn=True)
 
-            process_single(video, lyrics, output, no_burn=True)
-
+            self.assertEqual(result.status, "success")
             self.assertFalse(output.exists())
+            self.assertFalse(output.with_suffix(".whisper.json").exists())
             self.assertTrue(output.with_suffix(".srt").exists())
-            self.assertTrue(output.with_suffix(".alignment.json").exists())
+            self.assertTrue(Path(result.outputs["report"]).exists())
             report = json.loads(
-                output.with_suffix(".alignment.json").read_text(encoding="utf-8")
+                Path(result.outputs["report"]).read_text(encoding="utf-8")
             )
             self.assertEqual(report["summary"]["matched_coverage"], 1.0)
+
+    def test_cached_transcript_still_requires_audio_alignment(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            video, lyrics, output = root / "broken.mp4", root / "sample.txt", root / "out.mp4"
+            video.write_bytes(b"not a video")
+            lyrics.write_text("一番目|第一行\n", encoding="utf-8")
+            segments = [segment_with_words([WordTiming(1, 2, "一番目")])]
+            save_transcript_cache(output.with_suffix(".whisper.json"), segments,
+                                  _transcript_metadata(video, True, "original"))
+            with patch.object(sync, "transcribe_audio", side_effect=AssertionError("unexpected inference")):
+                with self.assertRaises(sync.CommandError) as caught:
+                    process_single(video, lyrics, output, no_burn=True, audio_source="original")
+            self.assertNotEqual(caught.exception.returncode, 0)
+            self.assertIn(str(video), caught.exception.command)
+            self.assertFalse(output.with_suffix(".srt").exists())
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg and FFprobe required")
+    def test_short_webm_exports_default_mp4_with_real_subtitles_and_audio(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            video, lyrics, output = root / "sample.webm", root / "sample.txt", root / "sample_subtitled.mp4"
+            ffmpeg = sync._get_ffmpeg_path()
+            subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=black:s=320x240:r=10:d=0.8",
+                            "-f", "lavfi", "-i", "sine=frequency=500:duration=0.8", "-c:v", "libvpx-vp9",
+                            "-c:a", "libopus", str(video)], capture_output=True, check=True)
+            lyrics.write_text("一番目|第一行\n二番目|第二行\n", encoding="utf-8")
+            self._write_complete_alignment_cache(video, output)
+            result = process_single(video, lyrics)
+            self.assertEqual(result.outputs["video"], str(output))
+            info = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=format_name:stream=codec_name",
+                                   "-of", "json", str(output)], capture_output=True, check=True)
+            media = json.loads(info.stdout)
+            self.assertIn("mp4", media["format"]["format_name"].split(","))
+            self.assertEqual({stream["codec_name"] for stream in media["streams"]}, {"h264", "aac"})
+            frame = subprocess.run([ffmpeg, "-v", "error", "-ss", "0.2", "-i", str(output), "-frames:v", "1",
+                                    "-pix_fmt", "gray", "-f", "rawvideo", "-"], capture_output=True, check=True)
+            self.assertGreater(max(frame.stdout), 100)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ from pathlib import Path
 
 from speech_catalog import ALIGN_MODELS
 from speech_subtitles import _valid_span
+from subtitle_delivery import check_cancelled, timeline_warnings
 
 PROFILE = "mv-whisperx-lyrics-v1"
 
@@ -20,9 +21,10 @@ def source_text(text: str) -> str:
                    and not c.isspace())
 
 
-def metadata(transcript_metadata: dict, lyrics: list) -> dict:
+def metadata(transcript_metadata: dict, lyrics: list, min_match_score: float = 55.0) -> dict:
     return {**transcript_metadata, "profile": PROFILE, "whisperx": "3.8.6",
-            "align_model": ALIGN_MODELS["ja"], "source_lines": [line.ja for line in lyrics]}
+            "align_model": ALIGN_MODELS["ja"], "source_lines": [line.ja for line in lyrics],
+            "min_match_score": max(75.0, float(min_match_score))}
 
 
 def load_cache(path: Path, expected: dict, lyrics: list, helpers):
@@ -34,8 +36,11 @@ def load_cache(path: Path, expected: dict, lyrics: list, helpers):
         if not all(_valid_span(row) for row in records):
             return None
         items = [helpers.AlignmentItem(**row) for row in records]
+        timeline_warnings(items)
         for item, line in zip(items, lyrics):
             item.text, item.source_text = line.zh, line.ja
+        saved = {**saved, "aligned_lines": sum(item.status == "whisperx" for item in items),
+                 "asr_anchor_lines": sum(item.status == "asr_anchor" for item in items), "unresolved_lines": []}
         return items, saved
     except (OSError, ValueError, KeyError, TypeError):
         return None
@@ -116,6 +121,7 @@ def align_lyrics(audio_path: Path, segments: list, lyrics: list, min_match_score
     rows, diagnostics = {}, []
     try:
         for index, window in enumerate(windows):
+            check_cancelled()
             record = dict(window)
             try:
                 left, right = int(window["start"] * sample_rate), min(len(audio), math.ceil(window["end"] * sample_rate))
