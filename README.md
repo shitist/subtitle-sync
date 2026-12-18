@@ -4,9 +4,9 @@
 
 ## 下载与启动
 
-**[下载 Windows 版 SubtitleSync-v0.3.6.exe](https://github.com/shitist/subtitle-sync/releases/download/v0.3.6/SubtitleSync-v0.3.6.exe)** · [查看发布记录](https://github.com/shitist/subtitle-sync/releases)
+**[下载 Windows 版 SubtitleSync-v0.4.0.exe](https://github.com/shitist/subtitle-sync/releases/download/v0.4.0/SubtitleSync-v0.4.0.exe)** · [查看发布记录](https://github.com/shitist/subtitle-sync/releases)
 
-无需安装和解压，打开 EXE 即可使用。音频处理依赖单独安装到 Python 环境，首次使用会下载所选模型。
+双击 EXE 即可打开界面。首次处理视频前，按下表安装所需的 Python 环境。只用一种打轴方式时，安装对应的环境即可。首次运行会下载所需模型。
 
 | 处理模式 | 需要提供 | 字幕语言 | 运行环境 |
 |---|---|---|---|
@@ -17,7 +17,7 @@
 
 需要 **Python 3.12** 和 **FFmpeg**。按上表选择对应的环境。
 
-- **使用 EXE**：从 [Release 的源码压缩包](https://github.com/shitist/subtitle-sync/releases/tag/v0.3.6) 取出所需的 `requirements-*.txt`，放到 EXE 同目录，在该目录运行下方命令。
+- **使用 EXE**：从 [v0.4.0 发布页](https://github.com/shitist/subtitle-sync/releases/tag/v0.4.0) 下载 `Source code (zip)`，解压后双击exe即可使用。
 - **使用源码**：在项目目录运行下方命令。
 
 ### 歌词声学对齐（MMS＋TIFA）
@@ -37,28 +37,49 @@ py -3.12 -m venv .venv-whisperx
 .\.venv-whisperx\Scripts\python.exe -X utf8 -m pip install -r requirements-speech.txt
 ```
 
-GUI 会优先使用对应环境，缺少组件时显示安装命令。GPU 运行需要匹配的 PyTorch／CTranslate2 CUDA 运行库。
+安装后，选择要使用的处理模式，点击「设置 → 检查当前环境」查看缺少的组件和安装命令。GPU 运行需要匹配的 PyTorch／CTranslate2 CUDA 运行库。
 
 ## 使用方式
 
 ### MV 歌词打轴
 
 1. 选择「MV 歌词打轴」，拖入视频和双语歌词。
-2. 选择打轴方式和识别音源。音源可用原始混音，也可用 Demucs 分离人声。
-3. 只需要字幕时勾选「仅生成 SRT」；输出硬字幕视频时可选字体和字号。
+2. 选择打轴方式和识别音源。音源可用原始混音或 Demucs 分离人声。
+3. 选择「仅生成 SRT」或「硬字幕视频」，点击「开始处理」。硬字幕模式可选字体和字号，SRT文件会独立保留。
 
 | 打轴方式 | 怎么对齐 | 可选辅助 |
 |---|---|---|
 | **歌词声学对齐（推荐）** | 日文原词直接参与 MMS＋TIFA 强制对齐，时间按行号映射到中文 | Demucs 人声分离 |
 | **WhisperX** | Whisper 识别给出大致位置，WhisperX 再按日文原词精对齐 | Demucs 人声分离、VAD、画面歌词辅助（OCR） |
 
-有完整原词的日语 MV，推荐 MMS＋TIFA。在已测试的 MV 中，这条路线比原 Whisper Large v3 识别路线更快、对轴更准，同时模型也更轻量。
+有完整日文原词时，推荐 MMS＋TIFA。字幕跟随实际演唱时间。如果希望字幕跟随 MV 中的歌词动画，可在「歌词校对」中手动调整。
 
-MMS＋TIFA 按演唱时间打轴；如果要跟MV的歌词动画对齐，需要另外手动调整。漏词、重叠和声、混响和重伴奏会一定程度上影响精度，目前在尽力优化中。具体参见 [release note](https://github.com/shitist/subtitle-sync/releases/tag/v0.3.4)。
+遇到歌词里没写出的和声或即兴演唱时，程序会比较多个可能的演唱位置，必要时一起调整连续几句。连续缺词或多次重复同一句时，仍可能对到另一段。目前仍没有较好的解决办法， 是下一步优化的目标。
 
 画面歌词辅助（OCR）仅推荐在 MV 原字幕非常清晰时使用。
 
+#### 歌词校对
+
+在「单文件」中选择「歌词声学对齐」，选好视频、歌词和输出位置，点击「歌词校对」。
+
+| 想做什么 | 怎么操作 |
+|---|---|
+| 检查或修改读音 | 展开「读音修正」，点「查看读音」。单句可填写整句实际唱法，同一词多次出现可在「更多 → 歌曲读音词表」逐行填写，如 `目一杯=めいっぱい`。单句修正优先。 |
+| 快速检查异常 | 打轴后点「仅异常」。试听后确认时间正确，点「标为正常」消除提示，保留自动时间。 |
+| 比较不同时间 | 点「当前」试听现有时间，点「MMS」「TIFA」等候选试听其他时间。播放的都是原片音频，只截取所选区间。选好后点「采用」即可保存。 |
+| 手调起止时间 | 修改开始或结束时间，点「试听修改」检查，再点「保存修改」。 |
+| 使用已有字幕的时间 | 点「更多 → 导入 SRT」。程序核对句序和译文后导入时间。 |
+| 撤销修改 | 用 Ctrl+Z 撤销、Ctrl+Y 重做。「恢复自动结果」会清除当前句的手改时间和单句读音修正。 |
+
+手调时间或采用候选时，若与邻句重叠，程序会保留刚调整的时间并缩短邻句。撤销时一起恢复。若邻句会因此消失，程序会提示并保留原时间。
+
+**保存后何时生效？** 首次打轴前保存的读音会在「开始处理」时使用。已有成品时，保存只更新校对记录。全部改完后点一次「重新导出」即可更新 SRT 和所选视频。只改时间或中文译文时可复用对齐结果。改过读音时会自动更新受影响的句子，保留手动调整的时间。
+
+句首和句尾默认独立判断。需要为重复段落寻找更多候选时，可在主界面打开「设置 → 启用实验对齐」，再试听并手动采用候选。
+
 #### 歌词格式
+
+支持 UTF-8 或带 BOM 的 UTF-16 文本。使用 `.lrc` 时，每行最多保留一个时间标签。程序会去掉标签，按下方格式读取双语歌词并重新打轴。要保留已有时间，请使用「导入 SRT」。
 
 **逐行排列**：每行写「日文＋分隔符＋中文」，分隔符用 `|` 或 Tab。
 
@@ -95,23 +116,27 @@ MMS＋TIFA 按演唱时间打轴；如果要跟MV的歌词动画对齐，需要�
 
 ### 批量处理与硬字幕
 
-- **批量处理**：在「批量处理」选目录。MV 的视频和歌词按文件名匹配，例如 `song_a.mp4` 对应 `song_a.txt`。
+- **批量处理**：选择视频目录。MV 按同名 `.txt` 或 `.lrc` 匹配歌词，缺少歌词时跳过该视频。点「设置 → 查看本次结果」查看每项状态，点「设置 → 仅重试失败项」重新处理失败或取消的项目。
+- **导出格式**：默认 MP4。指定 MKV 或 WebM 时自动选择相应的编码器。输出前检查输入与输出路径冲突。
 - **硬字幕**：字体可选 Noto Sans 中文、Noto Sans 日文或微软雅黑，可调整字号大小。
 
 ## 输出与复用
 
-以 `song_subtitled` 为例：
+完整导出会在输出目录生成 `song_subtitled.srt`，选择硬字幕时还会生成 `song_subtitled.mp4`。两种模式都生成对齐报告。在「设置 → 打开当前对齐报告」查看，批量模式先选中视频。若有更新的草稿，报告窗口和歌词校对会打开同一份草稿。
 
-| 文件 | 内容 |
+项目数据保存在隐藏目录 `.subtitle-sync/song_subtitled/`。移到其他目录继续校对时，请连同原片、歌词和隐藏目录一起复制。旧项目可以直接打开，下次保存校对或导出时会自动收纳可识别的旧文件。
+
+| 项目内文件 | 内容 |
 |---|---|
-| `song_subtitled.srt` | 字幕文件 |
-| `song_subtitled.mp4` | 烧入硬字幕的视频 |
-| `song_subtitled.alignment.json` | 对轴报告；MV 模式也在这里保存对齐缓存 |
-| `song_subtitled.whisper.json` | MV WhisperX 的原始识别片段和逐词时间 |
-| `song_subtitled.speech.json` | 视频自动字幕的识别与对齐缓存 |
-| `song_subtitled.ocr.json` | 启用画面歌词辅助后保存的扫描缓存 |
+| `alignment.json`、`delivery.json` | 对齐报告和导出清单 |
+| `review.json`、`review.previous.json` | 当前和上一次保存的校对记录，包括时间、读音、词表和已确认的句子 |
+| `draft/` | 当前草稿，缺行时默认暂停烧录，保留已有成品 |
+| `backup/` | 最近一次正式导出替换下来的文件 |
+| `whisper.json`、`speech.json`、`ocr.json` | 相应模式的识别或扫描缓存 |
 
-只改中文翻译时可以复用已有的对齐结果；改日文原词后重新对齐。需要从头运行时，使用「重新对齐」或「重新识别」。
+需要从头运行时，使用「重新对齐」或「重新识别」。
+
+「设置 → 管理缓存」可查看和清理处理缓存。默认上限 4096 MiB，可以用 `SUBTITLE_CACHE_MB` 调整，设为 0 可关闭持久化音轨和窗口缓存。清理不影响模型、词典或校对文件。
 
 ## 进阶用法
 
@@ -141,6 +166,11 @@ MMS＋TIFA 按演唱时间打轴；如果要跟MV的歌词动画对齐，需要�
 | `--no-vad` | 关闭 Whisper 的静音过滤 |
 | `--ocr-assist` | MV WhisperX 启用画面歌词辅助 |
 | `--min-match-score 60` | 设置 MV WhisperX 文本定位的最低相似度 |
+| `--project-options options.json` | 例如 `{"experimental":true,"recompute":[25,27]}`，行号从 1 开始。局部重算需要同版本同音轨的基准报告 |
+| `--job-results result.json` | 保存任务状态和逐项输出路径 |
+| `--retry-results result.json` | 批量模式下只处理上次失败或取消的项目 |
+
+退出码 0 表示成功，1 表示失败、跳过或空批次，2 表示草稿或命令行参数错误，130 表示取消。查看任务结果文件区分具体情况。
 
 </details>
 
@@ -151,7 +181,7 @@ MMS＋TIFA 按演唱时间打轴；如果要跟MV的歌词动画对齐，需要�
 - **MV WhisperX**：Whisper 逐词识别 → 按识别文本定位日文歌词 → WhisperX 字符级精对齐 → 映射到中文。识别时没有找到锚点的行会与相邻行一起对齐。
 - **视频自动字幕**：faster-whisper 识别 → 释放识别模型 → 按语言加载 WhisperX 对齐模型 → 分句。使用 WhisperX 3.8.6 的 41 个默认对齐语言配置。
 
-MMS＋TIFA 报告用 `refined` 和 `coarse_only` 标记精对齐和粗对齐的结果，单独修正的句首另有记录。MV WhisperX 报告中，`whisperx` 表示字符级对齐，`asr_anchor` 表示沿用识别锚点时间；仍缺少时间的行记为 `unresolved`，并停止输出新 SRT。视频自动字幕用 `aligned_segments` 和 `asr_segments` 分别统计两种时间来源。
+MMS＋TIFA 报告中，`refined` 表示至少一端采纳了精对齐或独立复查结果，`coarse_only` 表示沿用粗定位。每句的 `time_sources` 分别记录显示起止时间的来源，手改端标为 `manual`。原始声学区间、复查候选、最终显示时间分别记录。MV WhisperX 报告中，`whisperx` 表示字符级对齐，`asr_anchor` 表示沿用识别锚点时间，未定位的行记为 `unresolved`。只要还有可用行就可生成草稿。视频自动字幕单独记录识别回退片段、阅读速度和过长字幕。
 
 </details>
 
@@ -167,7 +197,7 @@ logs/run-YYYYMMDD-HHMMSS.log
 logs/run-YYYYMMDD-HHMMSS.json
 ```
 
-EXE 运行时，日志在程序同目录；源码运行时，日志在项目目录。可以用环境变量 `SUBTITLE_SYNC_PYTHON` 指定解释器。
+EXE 运行时，日志在程序同目录的 `logs` 中，源码运行时在项目的 `logs` 中。保留最近 10 次已结束任务的日志和当前重试清单。可以用环境变量 `SUBTITLE_SYNC_PYTHON` 指定解释器。
 
 </details>
 
@@ -191,6 +221,13 @@ Subtitle-tool/
 ├─ subtitle_sync.py        命令行入口与核心处理
 ├─ subtitle_sync_gui.py    PySide6 图形界面
 ├─ subtitle_style.py       字体预设与硬字幕样式
+├─ subtitle_delivery.py    输出提交、恢复与批量任务结果
+├─ subtitle_media.py       时间基准、封装与编码器
+├─ review_project.py       歌词预检、复核数据和 SRT 导入
+├─ subtitle_review_gui.py  逐句复核、原片试听与时间编辑
+├─ alignment_cache.py      音轨校验与缓存管理
+├─ runtime_doctor.py       运行环境检查
+├─ backend_manifest.py     后端版本和文件清单
 ├─ asr_models.py            Whisper 模型目录
 ├─ speech_catalog.py       语言与对齐模型目录
 ├─ speech_subtitles.py     视频自动字幕
@@ -216,7 +253,9 @@ Subtitle-tool/
 python -m unittest discover -s tests -v
 ```
 
-打包输出为 `dist/SubtitleSync.exe`。EXE 内置 PySide6、处理脚本、字体和许可文件，音频处理使用独立 Python 环境。外置核心脚本时请同步其处理模块和共用模块。
+打包输出为 `dist/SubtitleSync.exe`。默认使用内置处理脚本。通过 `SUBTITLE_SYNC_BACKEND` 指向外部后端目录时，程序会校验同版本的 `backend-manifest.json`、运行文件与摘要。
+
+`tools/regression_subtitles.py` 衡量两份 SRT 的版本差异。人工核验可用 `python tools/evaluate_review.py song.alignment.json --output labels.json` 创建独立标注表，试听后将已核验行的 `listened` 设为 true，起点和终点各填可接受的秒数区间，如 `[12.1, 12.2]`。再运行 `python tools/evaluate_review.py song.alignment.json --labels labels.json --output scores.json`。工具只计入已标注的行。
 
 </details>
 
