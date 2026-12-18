@@ -551,6 +551,24 @@ def _file_signature(path):
     return state.st_size, state.st_mtime_ns, state.st_ctime_ns, state.st_ino
 
 
+def _refinement_windows(coarse, duration, path_checks):
+    """Changing one group's length must not regroup the rest of the song."""
+    windows = plan_windows(coarse, duration)
+    prior = {item["line_id"]: LineSpan(**item) for check in path_checks
+             if check.get("applied") and check.get("reason") == "compact_phrases"
+             for item in check["original"]}
+    if not prior:
+        return windows
+    original = [prior.get(row.line_id, row) for row in coarse]
+    stable = [w for w in plan_windows(original, duration) if prior.keys().isdisjoint(w.context_ids)]
+    kept = {i for w in stable for i in w.keep_ids}
+    for w in windows:
+        ids = tuple(i for i in w.keep_ids if i not in kept)
+        if ids:
+            stable.append(type(w)(w.start, w.end, w.context_ids, ids))
+    return sorted(stable, key=lambda w: w.keep_ids[0])
+
+
 def align_audio(audio_path: Path, source_lines: list[str], progress=None, *, coarse_cache=None, checkpoint=None,
                 frame_checkpoint=None, cache_dir: Path | None = None, experimental: bool = False,
                 refresh: bool = False, recompute: tuple[int, int] | None = None) -> dict:
@@ -732,7 +750,7 @@ def align_audio(audio_path: Path, source_lines: list[str], progress=None, *, coa
     }
     if checkpoint:
         checkpoint(base_result)
-    windows = plan_windows(coarse, duration)
+    windows = _refinement_windows(coarse, duration, path_checks)
     del audio16
     gc.collect()
     refined = []

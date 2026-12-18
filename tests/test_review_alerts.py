@@ -6,7 +6,9 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
+from subtitle_delivery import OutputPlan
 
 from review_project import open_project, review_rows, save_project, write_json
 from subtitle_review_gui import ReviewDialog, time_choices
@@ -130,9 +132,9 @@ class ReviewAlertDialogTests(unittest.TestCase):
         for i in (2, 5):
             lines[i].update(end=i + .2, flags=["missing_edge_phoneme"])
         dialog = self._dialog(_pairs(8), dict(lines=lines, repeat_line_ids=list(range(8))))
-        self.assertEqual(dialog.table.item(0, 3).text(), "")
+        self.assertEqual(dialog.table.item(0).data(Qt.UserRole + 1)[2], 0)
         dialog.only_alerts.click()
-        self.assertEqual([dialog.table.item(i, 0).text() for i in range(dialog.table.rowCount())], ["3", "6"])
+        self.assertEqual([dialog.table.item(i).data(Qt.UserRole) for i in range(dialog.table.count())], [3, 6])
         self.assertIn("2 句疑似错位", dialog.summary.text())
         self.assertIn("整句只有", dialog.reason_label.text())
 
@@ -154,7 +156,7 @@ class ReviewAlertDialogTests(unittest.TestCase):
             dialog.listen_buttons["宽窗复查"].click()
             listen.assert_called_once_with(63.352, 66.642)
         self.assertEqual(open_project(self.lyrics, self.output)["rows"][0]["start"], 63.45)
-        dialog.adopt_buttons["宽窗复查"].click()
+        dialog.adopt_btn.click()
         row, = open_project(self.lyrics, self.output)["rows"]
         self.assertEqual((row["start"], row["end"]), (63.35245833, 66.64245833))
         self.assertTrue(row["lock_start"] and row["lock_end"])
@@ -172,7 +174,7 @@ class ReviewAlertDialogTests(unittest.TestCase):
         dialog.reading_edit.clear()
         self.assertEqual(dialog.save_btn.text(), "标为正常")
         dialog.save_btn.click()
-        self.assertEqual(dialog.table.rowCount(), 1)
+        self.assertEqual(dialog.table.count(), 1)
         self.assertEqual(dialog._selected_line(), 2)
         first, second = open_project(self.lyrics, self.output)["rows"]
         self.assertEqual([first["risk"], second["risk"]], [0, 2])
@@ -190,8 +192,10 @@ class ReviewAlertDialogTests(unittest.TestCase):
         lines = [dict(line_id=i, start=i, end=i+1) for i in range(3)]
         checks = [dict(line_id=1, review_candidates=[dict(label="单句复查", start=.81, end=2.25)])]
         dialog = self._dialog(_pairs(3), dict(lines=lines, endpoint_checks=checks))
-        dialog.table.setCurrentCell(1, 0)
-        dialog.adopt_buttons["单句复查"].click()
+        dialog.table.setCurrentRow(1)
+        with patch.object(dialog.preview, "listen"):
+            dialog.listen_buttons["单句复查"].click()
+        dialog.adopt_btn.click()
         def times():
             return [(r["start"], r["end"]) for r in open_project(self.lyrics, self.output)["rows"]]
         self.assertEqual(times(), [(0, .81), (.81, 2.25), (2.25, 3)])
@@ -209,7 +213,7 @@ class ReviewAlertDialogTests(unittest.TestCase):
         dialog.end_edit.setText("1.200")
         dialog.save_btn.click()
         self.assertEqual(dialog.rows[2]["start"], 1.2)
-        dialog.table.setCurrentCell(1, 0)
+        dialog.table.setCurrentRow(1)
         dialog.start_edit.setText("0.850")
         dialog.end_edit.setText("2.150")
         dialog.save_btn.click()
@@ -226,9 +230,11 @@ class ReviewAlertDialogTests(unittest.TestCase):
         lines = [dict(line_id=0, start=1, end=2), dict(line_id=1, start=2, end=3)]
         checks = [dict(line_id=1, review_candidates=[dict(label="单句复查", start=.9, end=2.5)])]
         dialog = self._dialog(_pairs(2), dict(lines=lines, endpoint_checks=checks))
-        dialog.table.setCurrentCell(1, 0)
-        dialog.adopt_buttons["单句复查"].click()
+        dialog.table.setCurrentRow(1)
+        with patch.object(dialog.preview, "listen"):
+            dialog.listen_buttons["单句复查"].click()
+        dialog.adopt_btn.click()
         self.assertIn("第 1 句将无法显示", dialog.feedback.text())
         self.assertEqual(dialog.rows[2]["start"], 2)
         self.assertFalse(dialog.history)
-        self.assertFalse(self.output.with_suffix(".review.json").exists())
+        self.assertFalse(OutputPlan(self.output, True).existing("review.json").exists())
