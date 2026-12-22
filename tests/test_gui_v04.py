@@ -60,6 +60,57 @@ class GuiV04Tests(unittest.TestCase):
         app.task_combo.setCurrentIndex(app.task_combo.findData("speech"))
         self.assertTrue(app.review_btn.isHidden())
 
+    def test_processing_allows_appearance_and_fresh_is_one_shot(self):
+        app = gui.App()
+        self.addCleanup(app.close)
+        app.video_edit.setText(str(self.video))
+        app.lyrics_edit.setText(str(self.lyrics))
+        app._apply_running_state(True)
+        try:
+            self.assertTrue(app.tools_btn.isEnabled())
+            app.theme_actions["light"].trigger()
+            self.assertEqual(app._theme_mode, "light")
+            self.assertFalse(app.doctor_action.isEnabled())
+            self.assertFalse(app.retry_action.isEnabled())
+            self.assertFalse(app.fresh_cb.isEnabled())
+        finally:
+            app._apply_running_state(False)
+        app.refresh_cb.click()
+        app.fresh_cb.click()
+        self.assertFalse(app.refresh_cb.isChecked())
+        with patch.object(app, "_start_processing") as start, patch.object(
+                gui.QMessageBox, "question", return_value=gui.QMessageBox.StandardButton.Yes):
+            app.start_btn.click()
+            config, = start.call_args.args
+            self.assertTrue(config["refresh"])
+            self.assertTrue(config["project_options"]["fresh"])
+            self.assertFalse(app.fresh_cb.isChecked())
+            self.assertNotIn("fresh", app._collect_config()["project_options"])
+
+    def test_changed_lyrics_can_release_one_conflict_from_review(self):
+        app = gui.App()
+        self.addCleanup(app.close)
+        app.video_edit.setText(str(self.video))
+        app.lyrics_edit.setText(str(self.lyrics))
+        app.output_edit.setText(str(self.plan.video))
+        project = open_project(self.lyrics, self.plan.video)
+        for i in (0, 1):
+            project["rows"][i].update(start=i+.2, lock_start=True)
+        path = save_project(project, self.plan.video)
+        original = path.read_bytes()
+        self.lyrics.write_text("新しい|新\n歌う|歌唱\nまたね|再见\n", encoding="utf8")
+        with patch.object(gui.QMessageBox, "question", return_value=gui.QMessageBox.StandardButton.No):
+            app.review_btn.click()
+        self.assertEqual(path.read_bytes(), original)
+        with patch.object(gui.QMessageBox, "question", return_value=gui.QMessageBox.StandardButton.Yes):
+            app.review_btn.click()
+        self.assertIsNotNone(app._review_window)
+        self.addCleanup(app._review_window.close)
+        restored = open_project(self.lyrics, self.plan.video)["rows"]
+        self.assertFalse(restored[0]["lock_start"])
+        self.assertEqual(restored[1]["start"], 1.2)
+        self.assertEqual(json.loads(path.with_suffix(".previous.json").read_bytes()), json.loads(original))
+
     def test_original_order_filter_save_reset_and_undo(self):
         project = open_project(self.lyrics, self.plan.video)
         project["rows"][0].update(start=1.234428, end=2.2, acoustic=[1.234428, 2.2])

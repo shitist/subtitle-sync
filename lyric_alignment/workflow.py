@@ -300,12 +300,14 @@ def _assemble(pairs, result, edits, helpers):
 def process_known_lyrics(video, lyrics_path, output, *, audio_source, no_burn, refresh, helpers,
                          subtitle_font="noto-sc", subtitle_size=None, project_options=None):
     from alignment_cache import package_version, separation_profile
-    from review_project import apply_edits, load_edits, parse_pairs, pronunciation_lines, source_ids
+    from review_project import SCHEMA, apply_edits, load_edits, parse_pairs, pronunciation_lines, source_ids
     from subtitle_delivery import OutputRun, plan_output
     from subtitle_media import TIMELINE_PROFILE
     from .resources import sha256
 
     options = project_options or {}
+    fresh = options.get("fresh") is True
+    refresh = refresh or fresh
     plan = plan_output(video, output, no_burn=no_burn)
     inputs = [video, lyrics_path]
     with OutputRun(plan, inputs=inputs) as run:
@@ -315,7 +317,10 @@ def process_known_lyrics(video, lyrics_path, output, *, audio_source, no_burn, r
         if not no_burn:
             helpers.preflight_burn(video, plan.video, subtitle_font, subtitle_size)
         original = [p["source"] for p in pairs]
-        edits, document = load_edits(output, original)
+        conflicts = []
+        edits, document = ({}, {}) if fresh else load_edits(output, original, conflicts=conflicts)
+        if conflicts:
+            print("原词已变更，跳过冲突的校对记录（原行号）：" + "、".join(map(str, conflicts)), flush=True)
         rows = [dict(id=key, source=text) for key, text in zip(source_ids(original), original)]
         apply_edits(rows, edits)
         sources = pronunciation_lines(rows, document.get("aliases", {}))
@@ -326,7 +331,7 @@ def process_known_lyrics(video, lyrics_path, output, *, audio_source, no_burn, r
             raise ValueError("校对文件属于另一个视频，请使用新的输出名称")
         if audio_source == "vocals":
             metadata["audio_preparation"] = separation_profile(helpers)
-        baseline = Path(options.get("baseline_report") or plan.current_report(video))
+        baseline = plan.report if fresh else Path(options.get("baseline_report") or plan.current_report(video))
         if baseline == plan.video.with_suffix(".alignment.json") and not baseline.exists():
             baseline = plan.report
         requested = options.get("recompute")
@@ -372,7 +377,14 @@ def process_known_lyrics(video, lyrics_path, output, *, audio_source, no_burn, r
             helpers.burn_subtitles(video, run.srt, run.video, subtitle_font=subtitle_font, subtitle_size=subtitle_size)
         status = "draft" if message else "success"
         parts = ("srt", "report") if no_burn else ("srt", "report", "video")
-        outputs = run.publish_draft(artifacts=parts) if message else run.commit()
+        if fresh and not message and plan.review.exists():
+            # Commit the reset together with the SRT. A failed or cancelled
+            # export must leave the previous review intact.
+            _write_json(run.folder / plan.review.name, dict(schema=SCHEMA, ids=source_ids(original),
+                        edits={}, aliases={}, video_sha256=metadata["video_sha256"]))
+            run.destinations["review"] = plan.review
+            parts += ("review",)
+        outputs = run.publish_draft(artifacts=parts) if message else run.commit(artifacts=parts)
         print(f"  SRT 文件: {outputs['srt']}\n  对轴报告: {outputs['report']}", flush=True)
         return run.make_result(status, outputs, message)
 

@@ -1037,7 +1037,10 @@ class App(QMainWindow):
 
         self.no_burn_cb = OutputSwitch()
         self.refresh_cb = QCheckBox("重新识别")
-        self.refresh_cb.setToolTip("忽略已有转录缓存，重新提取音频并识别。")
+        self.fresh_cb = QCheckBox("全新对齐")
+        self.fresh_cb.setToolTip("从原始歌词重新计算，忽略旧时间、读音和缓存。成功后旧校对记录转入备份。")
+        self.fresh_cb.toggled.connect(lambda on: on and self.refresh_cb.setChecked(False))
+        self.refresh_cb.toggled.connect(lambda on: on and self.fresh_cb.setChecked(False))
         self.ocr_assist_cb = QCheckBox("画面歌词辅助")
         self.ocr_assist_cb.setToolTip(
             "识别画面歌词并校正字幕时间。"
@@ -1052,7 +1055,7 @@ class App(QMainWindow):
         grid.addWidget(self.advanced, 10, 0, 1, 2, Qt.AlignLeft)
         checks_layout = QHBoxLayout(self.option_checks)
         checks_layout.setContentsMargins(0, 0, 0, 0)
-        for checkbox in (self.no_vad_cb, self.ocr_assist_cb, self.refresh_cb):
+        for checkbox in (self.no_vad_cb, self.ocr_assist_cb, self.refresh_cb, self.fresh_cb):
             checks_layout.addWidget(checkbox)
         checks_layout.addStretch()
         self.option_checks.hide()
@@ -1141,6 +1144,10 @@ class App(QMainWindow):
         self.no_vad_cb.setVisible(not acoustic)
         self.no_vad_cb.setText("启用 VAD" if speech else "禁用 VAD")
         self.refresh_cb.setText("重新对齐" if acoustic else "重新识别")
+        self.refresh_cb.setToolTip("重新计算，保留匹配的手动时间和读音。" if acoustic else "忽略已有转录缓存，重新提取音频并识别。")
+        self.fresh_cb.setVisible(acoustic)
+        if not acoustic:
+            self.fresh_cb.setChecked(False)
         self.no_vad_cb.setToolTip("歌词声学对齐始终保留整曲音频，不使用 VAD 裁切。" if acoustic else "保留所有音频区间。")
         self.ocr_assist_cb.setToolTip("歌词声学对齐使用音频与日文原词。" if acoustic else "用画面中已有的歌词校正局部漂移。")
         self._update_project_controls()
@@ -1404,6 +1411,20 @@ class App(QMainWindow):
         except ValueError as error:
             messagebox.showwarning("检查输入", str(error))
             return
+        if config["model"] == LYRIC_MODEL and self.fresh_cb.isChecked():
+            scope = "本批次所有歌曲" if config["mode"] == "batch" else "这首歌"
+            if QMessageBox.question(self, "全新对齐",
+                    f"{scope}将忽略手动时间和读音，成功导出后旧校对记录转入备份。继续吗？",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
+            config["project_options"]["fresh"] = True
+            config["refresh"] = True
+            self.fresh_cb.setChecked(False)
+            if self._review_window is not None:
+                self._review_window.close()
+                self._review_window.deleteLater()
+                self._review_window = None
         self._start_processing(config)
 
     def _show_review(self) -> None:
@@ -1416,7 +1437,17 @@ class App(QMainWindow):
             if self._review_window is not None and not self._review_window.resolve_unsaved():
                 return
             config["report"] = str(_review_report_path(config))
-            project = open_project(config["lyrics"], config["output"], report_path=config["report"])
+            conflicts = []
+            project = open_project(config["lyrics"], config["output"], report_path=config["report"],
+                                   conflicts=conflicts)
+            if conflicts:
+                numbers = "、".join(map(str, sorted(conflicts)))
+                if QMessageBox.question(self, "原词已变更",
+                        f"解除原第 {numbers} 句的冲突记录？其余匹配的修改会保留，原记录会备份。",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                    return
+                save_project(project, config["output"])
         except (OSError, ValueError) as error:
             DetailsDialog("歌词检查", "请核对歌词文件。", str(error), self).exec()
             return
@@ -1529,9 +1560,9 @@ class App(QMainWindow):
             dialog.setInformativeText(str(info["path"]))
             dialog.addButton(QMessageBox.StandardButton.Close)
             clear = dialog.addButton("清理缓存", QMessageBox.ButtonRole.DestructiveRole)
-            clear.setEnabled(bool(info["bytes"]))
+            clear.setEnabled(bool(info["bytes"]) and not self.running)
             dialog.exec()
-            if dialog.clickedButton() is clear:
+            if dialog.clickedButton() is clear and not self.running:
                 released = clear_cache()
                 QMessageBox.information(self, "缓存已清理", f"已释放 {released / 1024 ** 2:,.1f} MiB。")
         except (OSError, ValueError) as error:
@@ -1595,7 +1626,8 @@ class App(QMainWindow):
         if context["status"] == "completed" and outputs.get("report") and context.get("lyrics"):
             from review_project import open_project
             try:
-                project = open_project(context["lyrics"], context["output"], report_path=outputs["report"])
+                project = open_project(context["lyrics"], context["output"], report_path=outputs["report"],
+                                       conflicts=[])
                 rows = project["rows"]
                 if any(r.get("acoustic") for r in rows):
                     alerts = sum(r["risk"] >= 2 for r in rows)
@@ -2050,7 +2082,9 @@ class App(QMainWindow):
         self.refresh_cb.setEnabled(not running)
         self.ocr_assist_cb.setEnabled(not running)
         self.no_vad_cb.setEnabled(not running)
-        self.tools_btn.setEnabled(not running)
+        self.fresh_cb.setEnabled(not running)
+        self.doctor_action.setEnabled(not running)
+        self.retry_action.setEnabled(not running and self._last_batch_results is not None)
         self.cancel_btn.setVisible(running)
         self.cancel_btn.setEnabled(running and not self._cancel_requested.is_set())
         self.cancel_btn.setText("正在取消…" if self._cancel_requested.is_set() else "取消任务")

@@ -507,6 +507,8 @@ class OutputRun:
         report = video.with_suffix(".alignment.json") if legacy else self.plan.report
         manifest_path = video.with_suffix(".delivery.json") if legacy else self.plan.manifest
         targets = [self.plan.srt, report, manifest_path, *(video.with_suffix(ext) for ext in OUTPUT_EXTENSIONS)]
+        if not legacy and not journal.get("draft"):
+            targets.append(self.plan.review)
         if video.suffix.lower() in OUTPUT_EXTENSIONS:
             targets.append(video)
         if not legacy and journal.get("draft"):
@@ -553,7 +555,7 @@ class OutputRun:
         if self.plan.no_burn:
             artifacts = tuple(key for key in artifacts if key != "video")
         for key in artifacts:
-            staged = getattr(self, key)
+            staged = self.folder / self.plan.review.name if key == "review" else getattr(self, key)
             if not staged.is_file() or not staged.stat().st_size:
                 raise OSError(f"缺少导出文件: {staged}")
         reject_conflicts(self.destinations.values(), self.inputs)
@@ -567,7 +569,7 @@ class OutputRun:
             _directory(self.root / "draft")
             paths = {key: self.root / "draft" / path.name for key, path in paths.items()}
             reject_conflicts(paths.values(), self.inputs)
-        outputs = {key: str(path) for key, path in paths.items()}
+        outputs = {key: str(path) for key, path in paths.items() if key != "review"}
         atomic_json(self.folder / self.plan.manifest.name, self._manifest(status, outputs))
         backup = self.folder / "previous"
         promotion = self.folder / "promotion"

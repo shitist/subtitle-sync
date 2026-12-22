@@ -2343,7 +2343,7 @@ def main() -> int:
             project_options = json.loads(args.project_options.read_text(encoding="utf-8-sig"))
             if not isinstance(project_options, dict):
                 raise ValueError("内容须为 JSON 对象")
-            for name in ("experimental", "allow_partial"):
+            for name in ("experimental", "allow_partial", "fresh"):
                 if name in project_options and type(project_options[name]) is not bool:
                     raise ValueError(f"{name} 须为布尔值")
             recompute = project_options.get("recompute")

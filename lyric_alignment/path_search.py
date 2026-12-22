@@ -5,7 +5,7 @@ from itertools import groupby
 
 import numpy as np
 
-from .core import Window, coarse_lines, decode_frames, line_bounds, stretched_lines
+from .core import Window, coarse_lines, decode_frames, line_bounds
 
 
 def _unit_scores(path, targets, owners, evidence):
@@ -46,13 +46,28 @@ def _verify(row, rows, duration, run_window):
         return None
     window = Window(left, right, (i,), (i,))
     result, phones, _, _ = run_window(window, ownership={i: (left, right)}, review=True)
-    hit = result[0]
+    return _phone_support(result[0], phones)
+
+
+def _phone_support(hit, phones):
     supported = sum(p["end"] > p["start"] and (p["score"] or 0) >= .10
                     and (p["margin"] or 0) >= .06 for p in phones)
     sounded = [p for p in phones if p["end"] > p["start"] and p["score"] is not None]
     return {"coverage": hit.coverage, "supported": supported / max(1, len(phones)),
             "score": hit.acoustic_score, "start": hit.start, "end": hit.end,
             "interior_score": float(np.mean([p["score"] for p in sounded])) if sounded else None}
+
+
+def _verify_pair(pair, run_window):
+    # Give TIFA both lyrics and let it place their shared boundary freely.
+    left, right = pair[0].start, pair[1].end
+    if not 0 < right - left <= 24:
+        return {}
+    ids = tuple(r.line_id for r in pair)
+    bounds = {i: (left, right) for i in ids}
+    hits, phones, _, _ = run_window(Window(left, right, ids, ids), ownership=bounds, review=True)
+    return {hit.line_id: _phone_support(hit, [p for p in phones if p["line_id"] == hit.line_id])
+            for hit in hits}
 
 
 def _confirmed(row, new, old):
@@ -71,10 +86,6 @@ def _confirmed(row, new, old):
 def _select_conservative(rows, path, targets, owners, evidence, duration, run_window):
     """Only replace contiguous changed lines with both lexical and phonetic support."""
     checks = []
-    weak = stretched_lines(rows) | {r.line_id for r in rows if r.acoustic_score is not None
-                                  and r.acoustic_score < .4 and r.end - r.start >= 1.}
-    if not weak or not evidence.labels:
-        return checks, None
     # The extra state is available only before/after the lyrics or at an
     # inter-line separator. A run costs 12 log units plus 2.5 per voiced frame.
     separators = np.flatnonzero(owners < 0)
@@ -86,14 +97,14 @@ def _select_conservative(rows, path, targets, owners, evidence, duration, run_wi
     alternate = coarse_lines(other, owners, values, targets, evidence.times, evidence.step, len(rows))
     changed = [i for i, (a, b) in enumerate(zip(rows, alternate))
                if a.start is not None and _difference(a, b) > .04]
-    if weak.isdisjoint(changed) or not any(_difference(rows[i], alternate[i]) >= .5 for i in changed):
+    if not any(_difference(rows[i], alternate[i]) >= .5 for i in changed):
         return checks, None
     old_scores = _unit_scores(path, targets, owners, evidence)
     new_scores = _unit_scores(other, targets, owners, evidence)
     for _, group in groupby(enumerate(changed), lambda pair: pair[1] - pair[0]):
         ids = [i for _, i in group]
         moved = [i for i in ids if _difference(rows[i], alternate[i]) >= .5]
-        if not moved or weak.isdisjoint(ids) or any(i not in old_scores for i in ids):
+        if not moved or any(i not in old_scores for i in ids):
             continue
         gains = [_quality(alternate[i], new_scores[i]) - _quality(rows[i], old_scores[i]) for i in ids]
         check = {"line_ids": ids, "original": [rows[i].record() for i in ids],
@@ -145,7 +156,7 @@ def _unsupported_voice(path, targets, evidence, peak):
 
 def _verified_gain(row, old, new, quality, gain, relief):
     """Return the evidence for a move, and whether it can stand on its own."""
-    if not old or not new or old["score"] is None or new["coverage"] < .8 or new["supported"] < .5:
+    if not new or new["coverage"] < .8 or new["supported"] < .5:
         return None
     complete = new["start"] is not None and new["end"] is not None and new["score"] is not None
     score = new["score"] if complete else new["interior_score"]
@@ -157,7 +168,14 @@ def _verified_gain(row, old, new, quality, gain, relief):
             return None
     elif new["coverage"] < .9:
         return None
-    phone_gain = score - old["score"]
+    # An oversized crop or a missing phone cannot veto a complete reading.
+    # Require positive evidence from both models when comparison is censored.
+    prior = old and old["score"]
+    if prior is None:
+        if not complete or quality < .2 or gain < 0 or new["supported"] < .7 or score < .25:
+            return None
+        prior = max(.3, old["interior_score"] or 0) if old else .3
+    phone_gain = score - prior
     if phone_gain < -.15 or gain < -.20:
         return None
     # A missing edge, weak phonetics or a near tie cannot initiate a move.
@@ -189,6 +207,10 @@ def _best_chain(ids, rows, choices, duration):
             for index, (row, gain, anchor, detail) in enumerate(options):
                 if row.start < end - .0001 or (not index and not confirmed):
                     continue
+                # A background interval splits the phrase. A verified restart
+                # cannot retroactively confirm weak guesses across the gap.
+                if previous and index and detail.get("restart") and not confirmed and row.start - end > 2.:
+                    continue
                 # Starting a replacement needs more evidence than extending it.
                 value = total + gain - (.10 if index and not previous else 0.)
                 # A weak match can jump to a different repetition. Prefer a
@@ -211,19 +233,76 @@ def _best_chain(ids, rows, choices, duration):
     return selected[::-1]
 
 
+def _supported_restart(path, values, y, ids, i, vocab):
+    """Retry a forced, unsupported initial letter at real word onsets."""
+    first = np.flatnonzero(ids == i)[0]
+    start = np.flatnonzero(path == first)[0]
+    if values[path == first, y[first]].max() >= np.log(.1):
+        return path
+    stop = np.flatnonzero(path == np.flatnonzero(ids == i)[-1])[-1]
+    labels = values[start:stop].argmax(axis=1)
+    boundary = (labels[:-1] == vocab["|"]) | (labels[:-1] == vocab["[PAD]"])
+    starts = start + 1 + np.flatnonzero(boundary & (labels[1:] == y[first]))
+    # Score the entire prefix, so a coincidental first sound cannot win.
+    prefix = np.arange(first, min(first + 6, np.flatnonzero(ids == i)[-1] + 1))
+    prefix = prefix[y[prefix] != vocab["|"]]
+    def support(p):
+        return sum(np.exp(values[p == u, y[u]].max()) for u in prefix)
+    best = support(path)
+    for at in starts[:12]:
+        if len(values) - at < len(y) - first:
+            continue
+        tail = decode_frames(values[at:], y[first:], vocab["[PAD]"])
+        candidate = np.r_[np.full(at, -1), np.where(tail >= 0, tail + first, -1)]
+        score = support(candidate)
+        if score > best:
+            best, path = score, candidate
+    return path
+
+
+def _local_paths(rows, timed, disputed, targets, owners, evidence, peak):
+    """Try a single untranscribed interval before two consecutive lyrics.
+
+    Anchor the far end to the next line. A global background decoder can
+    skip the actual chorus in favour of an earlier repetition.
+    """
+    times, step = evidence.times, evidence.step
+    pad = evidence.vocabulary["[PAD]"]
+    for k, (i, j) in enumerate(zip(timed, timed[1:])):
+        if i not in disputed and j not in disputed:
+            continue
+        low = rows[timed[k-1]].end if k else 0.
+        high = rows[timed[k+2]].start if k+2 < len(timed) else times[-1] + step
+        left, right = np.searchsorted(times + step / 2, (low, high))
+        a = max(0, np.flatnonzero(owners == i)[0] - 1)
+        z = min(len(owners), np.flatnonzero(owners == j)[-1] + 2)
+        if right - left < z - a:
+            continue
+        y, ids = targets[a:z], owners[a:z]
+        gaps = [0, 1] if ids[0] < 0 else [0]
+        values = evidence.values[left:right]
+        bg = np.maximum(evidence.floor[left:right], peak[left:right] - 1.5)
+        path = decode_frames(values, y, pad, background=(gaps, bg, 5.))
+        path = _supported_restart(path, values, y, ids, i, evidence.vocabulary)
+        local = type(evidence)(values, times[left:right], step, evidence.vocabulary)
+        pair = coarse_lines(path, np.where(ids == i, 0, np.where(ids == j, 1, -1)),
+                            values, y, local.times, step, 2)
+        trial = rows.copy()
+        for line, row in zip((i, j), pair):
+            row.line_id = line
+            trial[line] = row
+        yield trial, _unit_scores(path, y, ids, local), _unsupported_voice(path, y, local, peak[left:right])
+
+
 def select_paths(rows, path, targets, owners, evidence, duration, run_window):
+    if not evidence.labels or not evidence.voice.any():
+        return []
     original = rows.copy()
     checks, conservative_path = _select_conservative(rows, path, targets, owners, evidence, duration, run_window)
-    if not evidence.labels or not evidence.voice.any():
-        return checks
     peak = evidence.values[:, evidence.labels].max(axis=1)
     measure = _unsupported_voice(path, targets, evidence, peak)
-    # Detect trouble on the initial decode. A first repair can remove most
-    # competing voice and still leave a stray syllable across a long pause.
+    # Unsupported voice contributes to scoring only, never eligibility.
     baseline = {i: measure(row) for i, row in enumerate(original) if row.start is not None}
-    seeds = {i for i, (seconds, ratio) in baseline.items() if seconds >= 1.2 and ratio >= .3}
-    if not seeds:
-        return checks
     before = _unit_scores(path, targets, owners, evidence)
     repaired = {i for i in baseline if rows[i] != original[i]}
     if repaired:
@@ -238,6 +317,16 @@ def select_paths(rows, path, targets, owners, evidence, duration, run_window):
     gaps = np.unique(np.r_[0, separators, separators + 1, len(targets)])
     pad = evidence.vocabulary["[PAD]"]
     candidates = {}
+    def collect(trial, cost, units, measure, pair=()):
+        for i in units:
+            row = trial[i]
+            if _difference(rows[i], row) < .45 or row.end - row.start < .18:
+                continue
+            quality = _quality(row, units[i])
+            gain = quality - _quality(rows[i], before[i])
+            relief = baseline[i][1] - measure(row)[1]
+            candidates.setdefault(i, []).append((trial, cost, quality, gain, relief, pair))
+
     # Decode whole paths first. Use each path's own neighbours during
     # validation, never the erroneous baseline crop of an adjacent lyric.
     for cost in (.5, 0., 1.5):
@@ -246,40 +335,57 @@ def select_paths(rows, path, targets, owners, evidence, duration, run_window):
         trial = coarse_lines(alt, owners, evidence.values, targets, evidence.times, evidence.step, len(rows))
         units = _unit_scores(alt, targets, owners, evidence)
         measure = _unsupported_voice(alt, targets, evidence, peak)
-        for i in baseline:
-            row = trial[i]
-            if i not in units or _difference(rows[i], row) < .45 or row.end - row.start < .18:
-                continue
-            gain = _quality(row, units[i]) - _quality(rows[i], before[i])
-            relief = baseline[i][1] - measure(row)[1]
-            candidates.setdefault(i, []).append((trial, cost, _quality(row, units[i]), gain, relief))
+        collect(trial, cost, units, measure)
 
     # Unpronounceable lyrics do not split an acoustic run.
     letter_counts = np.bincount(owners[(owners >= 0) & (targets != evidence.vocabulary["|"])],
                                 minlength=len(rows))
     timed = [i for i, row in enumerate(rows) if row.start is not None]
+    for trial, units, measure in _local_paths(rows, timed, set(candidates), targets, owners, evidence, peak):
+        collect(trial, "local", units, measure, tuple(sorted(units)))
     for changed, group in groupby(timed, key=candidates.__contains__):
         ids = list(group)
-        if not changed or seeds.isdisjoint(ids):
+        if not changed:
             continue
         choices = {i: [] for i in ids}
         check = dict(line_ids=ids, applied=False, reason="unconfirmed_compact_path", verification=[])
         checks.append(check)
+        paired = {}
         for i in ids:
             try:
                 old = _verify(rows[i], rows, duration, run_window)
                 seen = set()
-                for trial, cost, quality, gain, relief in candidates[i]:
+                for trial, cost, quality, gain, relief, pair in candidates[i]:
                     row = trial[i]
-                    key = (row.start, row.end, line_bounds(trial, i, duration))
+                    key = (row.start, row.end, line_bounds(trial, i, duration), pair)
                     if key in seen:
                         continue
                     seen.add(key)
                     new = _verify(row, trial, duration, run_window)
                     result = _verified_gain(row, old, new, quality, gain, relief)
+                    if (pair and i == pair[0] and gain >= .08 and relief > 0 and not (result and result[1])
+                            and not any(option[2] for option in choices[i])
+                            and (not old or old["score"] is None or old["score"] < .2)
+                            and pair[1] in ids and _difference(rows[pair[1]], trial[pair[1]]) >= .45):
+                        try:
+                            joint = _verify_pair([trial[p] for p in pair], run_window)
+                        except (ValueError, RuntimeError) as error:
+                            check["error"] = str(error)
+                            joint = {}
+                        if all(p in joint and (joint[p]["score"] or 0) >= .4
+                               and joint[p]["supported"] >= .65 and joint[p]["coverage"] >= .9
+                               for p in pair):
+                            paired[pair] = joint
+                    if pair in paired:
+                        new = paired[pair][i]
+                        result = _verified_gain(row, old, new, quality, gain, relief)
+                        if result and i == pair[0] and result[0] >= .2:
+                            result = result[0], True
                     detail = dict(line_id=i, old=old, new=new, background_cost=cost,
                                   start=row.start, end=row.end, quality=quality,
                                   gain=gain, relief=relief, selected=False)
+                    if pair in paired:
+                        detail.update(joint_ids=list(pair), restart=i == pair[0])
                     check["verification"].append(detail)
                     if result is not None:
                         score, anchor = result
@@ -287,6 +393,14 @@ def select_paths(rows, path, targets, owners, evidence, duration, run_window):
                         # It can still move with a verified neighbour.
                         anchor = anchor and int(letter_counts[i]) > 3
                         detail.update(score=score, independent=anchor)
+                        # A weak neighbour must not drag an already convincing
+                        # reading to a different repetition.
+                        shared = min(rows[i].end, row.end) - max(rows[i].start, row.start)
+                        if (not anchor and old and old["supported"] >= .8
+                                and ((old["score"] or 0) >= .5 and shared < .5 * (rows[i].end - rows[i].start)
+                                     or (old["score"] or 0) >= .4 and .0 < shared < .7 * (rows[i].end - rows[i].start)
+                                     and abs(row.end - rows[i].end) < .1 and gain < .04)):
+                            continue
                         if i in repaired and not anchor:
                             continue
                         choices[i].append((row, score, anchor, detail))

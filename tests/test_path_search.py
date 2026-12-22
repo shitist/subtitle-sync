@@ -84,7 +84,7 @@ class PathTests(unittest.TestCase):
 
     def test_competing_voice_in_a_long_tail_requires_independent_confirmation(self):
         # The wrong final vowel beats the old background state for ten seconds.
-        for n in (150, 420, 580, 850):
+        for n in (150, 420, 580, 850, 1300):
             rows, *args = song(WORD + "?" * n, ["abcd"], competing_score=-1.6)
             self.assertAlmostEqual(rows[0].end, .8 + n * .02)
             checks = select_paths(rows, *args, verify)
@@ -98,6 +98,20 @@ class PathTests(unittest.TestCase):
         checks = select_paths(rows, *args, same)
         self.assertTrue(checks)
         self.assertEqual(rows, before)
+
+    def test_short_dispute_is_verified_even_below_warning_threshold(self):
+        rows, *args = song(WORD + "?" * 50, ["abcd"], competing_score=-1.6)
+        self.assertAlmostEqual(rows[0].end, 1.8)
+
+        def check(window, **kwargs):
+            hits, phones, agreement, extra = verify(window, **kwargs)
+            if window.end > 1.5:
+                hits[0].acoustic_score = .05
+            return hits, phones, agreement, extra
+
+        checks = select_paths(rows, *args, check)
+        self.assertTrue(any(c["applied"] for c in checks))
+        self.assertAlmostEqual(rows[0].end, .8)
 
     def test_repair_does_not_regroup_distant_lyrics(self):
         rows = [LineSpan(i, i * 6., i * 6. + 5., "coarse") for i in range(16)]

@@ -115,6 +115,45 @@ class ProjectTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "第 1 句将无法显示"):
             rp.edit_timing(rows, 3, start=.002)
 
+    def test_shifted_unique_lock_survives_but_changed_repeat_is_not_reassigned(self):
+        project = self.project()
+        for i in (1, 2):
+            project["rows"][i].update(lock_start=True, start=i+.1)
+        rp.save_project(project, self.output)
+        self.lyrics.write_text("新|新增\nあ|甲\nい|乙\nあ|丙\nあ|丁", encoding="utf8")
+        conflicts = []
+        new = rp.open_project(self.lyrics, self.output, conflicts=conflicts)
+        self.assertEqual(conflicts, [3])
+        self.assertEqual(new["rows"][2]["start"], 1.1)
+        self.assertFalse(any(r["lock_start"] for r in new["rows"] if r["source"] == "あ"))
+
+    def test_fresh_export_ignores_history_and_rotates_only_on_success(self):
+        project = self.project()
+        project["rows"][0].update(start=.1, lock_start=True, override="き")
+        project["aliases"] = {"い": "う"}
+        path = rp.save_project(project, self.output)
+        previous = path.read_bytes()
+
+        def run():
+            return process_known_lyrics(self.video, self.lyrics, self.output, audio_source="original",
+                                        no_burn=True, refresh=False, helpers=sync, project_options={"fresh": True})
+
+        result = dict(duration=5, profile=PROFILE, lines=[
+            dict(line_id=i, start=i, end=i+.8, stage="refined") for i in range(3)])
+        with patch("lyric_alignment.workflow._infer", return_value=result) as infer, \
+                patch.object(rp, "load_edits", side_effect=AssertionError("history read")), \
+                patch("lyric_alignment.workflow.load_cache", side_effect=AssertionError("cache read")):
+            with patch.object(sync, "generate_srt", side_effect=OSError("full disk")):
+                with self.assertRaisesRegex(OSError, "full disk"):
+                    run()
+            self.assertEqual(path.read_bytes(), previous)
+            self.assertEqual(run().status, "success")
+            self.assertEqual(infer.call_args.args[2], ["あ", "い", "あ"])
+            self.assertTrue(infer.call_args.args[5])
+        self.assertEqual((path.parent / "backup" / path.name).read_bytes(), previous)
+        self.assertFalse(self.project()["rows"][0]["lock_start"])
+        self.assertFalse(self.project()["aliases"])
+
     def test_locked_export_and_recomputation(self):
         def infer(audio, sources, **kwargs):
             shift = .1 if kwargs.get("recompute") else 0

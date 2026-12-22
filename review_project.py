@@ -301,7 +301,7 @@ def _validate_times(rows, duration=None):
         prior = round(a*1000)
 
 
-def load_edits(output_path, sources):
+def load_edits(output_path, sources, *, conflicts=None):
     path = OutputPlan(Path(output_path), True).existing("review.json")
     if not path.exists():
         return {}, {}
@@ -309,10 +309,44 @@ def load_edits(output_path, sources):
     if not isinstance(doc, dict) or doc.get("schema") != SCHEMA or not isinstance(doc.get("edits"), dict):
         raise ValueError(f"无法读取校对文件：{path}")
     ids = source_ids(sources)
-    edits = doc["edits"]
-    for key, item in edits.items():
-        if key not in ids or not isinstance(item, dict) or item.get("line") != ids.index(key) + 1:
-            raise ValueError("原词或行序已改变，已有锁定行无法安全匹配。请先备份校对文件并重新核对。")
+    old_ids = doc.get("ids", [])
+    if not isinstance(old_ids, list) or not all(isinstance(k, str) for k in old_ids):
+        raise ValueError("校对文件行号无效")
+    old_counts = Counter(key.split(":")[0] for key in old_ids)
+    new_counts = Counter(key.split(":")[0] for key in ids)
+    positions = {key: i for i, key in enumerate(ids)}
+    # Insertion/deletion can shift an entire unchanged block. Transfer only
+    # keys that have not crossed any other surviving lyric.
+    surviving = [positions.get(key, -1) for key in old_ids]
+    left = []
+    high = -1
+    for pos in surviving:
+        left.append(high)
+        high = max(high, pos)
+    right = [len(ids)] * len(old_ids)
+    low = len(ids)
+    for i in reversed(range(len(old_ids))):
+        right[i] = low
+        if surviving[i] >= 0:
+            low = min(low, surviving[i])
+    edits = {}
+    for key, item in doc["edits"].items():
+        if not isinstance(item, dict) or type(item.get("line")) is not int:
+            raise ValueError("校对记录行号无效")
+        previous = item["line"] - 1
+        index = positions.get(key, -1)
+        digest = key.split(":")[0]
+        # Never silently move a lock to another occurrence of a repeated lyric.
+        if (not 0 <= previous < len(old_ids) or old_ids[previous] != key or
+                not left[previous] < index < right[previous] or
+                old_counts[digest] != new_counts[digest] or
+                (new_counts[digest] > 1 and
+                 old_ids[max(0, previous-1):previous+2] != ids[max(0, index-1):index+2])):
+            if conflicts is None:
+                raise ValueError("原词或行序已改变，请打开歌词校对解除冲突记录。")
+            conflicts.append(item["line"])
+            continue
+        edits[key] = dict(item, line=index + 1)
         if any(edge in item and not _valid_number(item[edge]) for edge in ("start", "end")):
             raise ValueError(f"第 {item['line']} 行锁定时间无效")
         if not isinstance(item.get("override", ""), str):
@@ -321,18 +355,6 @@ def load_edits(output_path, sources):
         if not isinstance(order, dict) or any(k not in ("start", "end") or k not in item
                                                or type(v) is not int or v < 1 for k, v in order.items()):
             raise ValueError(f"第 {item['line']} 行时间修改记录无效")
-    old_ids = doc.get("ids", [])
-    if old_ids != ids:
-        old_counts = Counter(key.split(":")[0] for key in old_ids)
-        new_counts = Counter(key.split(":")[0] for key in ids)
-        for key in edits:
-            digest = key.split(":")[0]
-            if old_counts[digest] != new_counts[digest]:
-                raise ValueError("重复歌词的次数有变化，请先备份校对文件并确认行序。")
-            if new_counts[digest] > 1:
-                index = ids.index(key)
-                if old_ids[max(0, index-1):index+2] != ids[max(0, index-1):index+2]:
-                    raise ValueError("重复歌词上下文有变化，请先备份校对文件并确认行序。")
     return edits, doc
 
 
@@ -389,10 +411,10 @@ def edit_timing(rows, line, **changes):
     fit_neighbors(rows)
 
 
-def open_project(lyrics_path, output_path, *, report_path=None):
+def open_project(lyrics_path, output_path, *, report_path=None, conflicts=None):
     pairs = parse_pairs(lyrics_path)
     sources = [p["source"] for p in pairs]
-    edits, doc = load_edits(output_path, sources)
+    edits, doc = load_edits(output_path, sources, conflicts=conflicts)
     warnings = []
     report_path = Path(report_path) if report_path else OutputPlan(Path(output_path), True).current_report()
     report = {}
