@@ -4,21 +4,27 @@
 
 ## 下载与启动
 
-**[下载 Windows 版 SubtitleSync-v0.4.0.exe](https://github.com/shitist/subtitle-sync/releases/download/v0.4.0/SubtitleSync-v0.4.0.exe)** · [查看发布记录](https://github.com/shitist/subtitle-sync/releases)
+**[下载 Windows 版 SubtitleSync-v0.5.0.exe](https://github.com/shitist/subtitle-sync/releases/download/v0.5.0/SubtitleSync-v0.5.0.exe)** · [查看发布记录](https://github.com/shitist/subtitle-sync/releases)
 
-双击 EXE 即可打开界面。首次处理视频前，按下表安装所需的 Python 环境。只用一种打轴方式时，安装对应的环境即可。首次运行会下载所需模型。
+下载 EXE 后双击启动，无需下载源码或预装 Python。EXE 已内置 FFmpeg。
 
-| 处理模式 | 需要提供 | 字幕语言 | 运行环境 |
-|---|---|---|---|
-| MV 歌词打轴 | 视频、逐行对应的中日歌词 | **中文** | 歌词声学对齐用 `.venv-align`；WhisperX 用 `.venv-whisperx` |
-| 视频自动字幕 | 视频 | 视频原语言 | `.venv-whisperx` |
+| 处理模式 | 需要提供 | 字幕语言 |
+|---|---|---|
+| MV 歌词打轴 | 视频、逐行对应的中日歌词 | **中文** |
+| 视频自动字幕 | 视频 | 视频原语言 |
 
-## 安装运行依赖
+### 首次使用
 
-需要 **Python 3.12** 和 **FFmpeg**。按上表选择对应的环境。
+选择处理模式并点击「开始处理」。程序会优先复用兼容的环境。若提示缺少组件，点击「安装并继续」，程序会自动安装独立的 Python 3.12 环境和所需组件，然后继续当前任务。也可以通过「设置 → 检查当前环境」安装。
 
-- **使用 EXE**：从 [v0.4.0 发布页](https://github.com/shitist/subtitle-sync/releases/tag/v0.4.0) 下载 `Source code (zip)`，解压后双击exe即可使用。
-- **使用源码**：在项目目录运行下方命令。
+- 歌词声学对齐（MMS＋TIFA）和 WhisperX 分别使用独立环境，按需安装。视频自动字幕与 MV 的 WhisperX 路线共用同一套环境。
+- 首次使用请保持联网。模型和词典会按需下载，首次打开原片预览时会自动下载 mpv。
+- 自动安装的运行环境和播放器保存在 `%LOCALAPPDATA%\SubtitleSync\runtime`，更新 EXE 后可继续使用。
+
+<details>
+<summary>从源码运行或手动配置处理环境</summary>
+
+以下命令适用于手动配置。请先安装 Python 3.12，再在项目目录中按需选择一套环境。
 
 ### 歌词声学对齐（MMS＋TIFA）
 
@@ -37,7 +43,9 @@ py -3.12 -m venv .venv-whisperx
 .\.venv-whisperx\Scripts\python.exe -X utf8 -m pip install -r requirements-speech.txt
 ```
 
-安装后，选择要使用的处理模式，点击「设置 → 检查当前环境」查看缺少的组件和安装命令。GPU 运行需要匹配的 PyTorch／CTranslate2 CUDA 运行库。
+安装后可在「设置 → 检查当前环境」中验证。GPU 运行需要匹配的 PyTorch／CTranslate2 CUDA 运行库。
+
+</details>
 
 ## 使用方式
 
@@ -60,7 +68,7 @@ py -3.12 -m venv .venv-whisperx
 
 #### 歌词校对
 
-在「单文件」中选择「歌词声学对齐」，选好视频、歌词和输出位置，点击「歌词校对」。
+在「单文件」中选择「歌词声学对齐」，选好视频、歌词和输出位置，点击「歌词校对」。打轴后，选中歌词即可预览对应的原片画面。预览字幕沿用硬字幕的字体和字号设置。
 
 | 想做什么 | 怎么操作 |
 |---|---|
@@ -134,9 +142,13 @@ py -3.12 -m venv .venv-whisperx
 | `backup/` | 最近一次正式导出替换下来的文件 |
 | `whisper.json`、`speech.json`、`ocr.json` | 相应模式的识别或扫描缓存 |
 
-需要从头运行时，使用「重新对齐」或「重新识别」。
+重新处理时，三种选项对历史记录的处理方式不同。
 
-「设置 → 管理缓存」可查看和清理处理缓存。默认上限 4096 MiB，可以用 `SUBTITLE_CACHE_MB` 调整，设为 0 可关闭持久化音轨和窗口缓存。清理不影响模型、词典或校对文件。
+- **重新对齐**：重新计算歌词时间，保留仍能匹配的手动时间和读音。原词或行序变动导致锁定冲突时，可在「歌词校对」中解除冲突记录。
+- **全新对齐**：忽略旧时间、读音和缓存，从原始歌词重新计算。成功导出后，旧校对记录转入备份。
+- **重新识别**：忽略已有转录缓存，重新提取音频并识别。
+
+「设置 → 管理缓存」可查看和清理处理缓存。默认上限 4096 MiB，可以用 `SUBTITLE_CACHE_MB` 调整，设为 0 可关闭持久化音轨和窗口缓存。
 
 ## 进阶用法
 
@@ -205,7 +217,7 @@ EXE 运行时，日志在程序同目录的 `logs` 中，源码运行时在项�
 
 ### 从源码运行
 
-安装所选路线的运行环境后，在项目目录执行：
+安装 Python 3.12 后，在项目目录执行以下命令启动界面。处理环境可在首次使用时自动安装。
 
 ```powershell
 py -3.12 -m venv .venv-gui
@@ -225,6 +237,8 @@ Subtitle-tool/
 ├─ subtitle_media.py       时间基准、封装与编码器
 ├─ review_project.py       歌词预检、复核数据和 SRT 导入
 ├─ subtitle_review_gui.py  逐句复核、原片试听与时间编辑
+├─ review_video.py         mpv 原片预览与区间播放
+├─ managed_runtime.py      播放器下载与处理环境安装
 ├─ alignment_cache.py      音轨校验与缓存管理
 ├─ runtime_doctor.py       运行环境检查
 ├─ backend_manifest.py     后端版本和文件清单
@@ -261,4 +275,4 @@ python -m unittest discover -s tests -v
 
 ## 许可证
 
-项目代码采用 [MIT License](LICENSE)。MMS 和 TIFA 权重采用 CC BY-NC-SA 4.0；第三方代码、模型、词典和字体的许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+项目代码采用 [MIT License](LICENSE)。MMS 和 TIFA 权重采用 CC BY-NC-SA 4.0；mpv 播放器及其他第三方代码、模型、词典和字体的许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

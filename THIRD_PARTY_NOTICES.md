@@ -18,6 +18,9 @@ Subtitle Sync 项目代码采用 [MIT License](LICENSE)。
 | TIFA 代码 | [openvpi/TIFA](https://github.com/openvpi/TIFA/blob/7b210ca36ff5a2b79187fb1727af58fc977cc301/LICENSE) | MIT |
 | g2pflow 0.4.0 | [openvpi/g2pflow](https://github.com/openvpi/g2pflow/tree/v0.4.0) | 主代码 MIT；安装包内其他代码和词典包含 Apache-2.0、CC BY-SA 3.0、CC BY-SA 4.0，见包内许可文件 |
 | FFmpeg | [FFmpeg 许可](https://ffmpeg.org/legal.html) | LGPL-2.1+；启用 GPL 组件的构建采用 GPL，具体见所用二进制的构建信息 |
+| mpv（歌词校对预览） | [mpv 源码](https://github.com/mpv-player/mpv/tree/afd386480c27e8556e9fdef503a9ca82ab754d4f) · [Windows 构建](https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261210) | mpv 主程序采用 GPL-2.0-or-later，见[上游版权说明](https://github.com/mpv-player/mpv/blob/afd386480c27e8556e9fdef503a9ca82ab754d4f/Copyright)和[许可全文](https://github.com/mpv-player/mpv/blob/afd386480c27e8556e9fdef503a9ca82ab754d4f/LICENSE.GPL) |
+
+mpv © 2000–2026 mpv/MPlayer/mplayer2 projects。Subtitle Sync 首次使用校对预览时从上述构建发布页下载 mpv，以独立进程运行。Subtitle Sync 的 EXE 不包含 mpv 可执行文件。
 
 ## 模型权重
 
