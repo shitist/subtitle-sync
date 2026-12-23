@@ -44,13 +44,13 @@ a = Analysis(
         "PySide6.QtCore",
         "PySide6.QtGui",
         "PySide6.QtWidgets",
-        "PySide6.QtMultimedia",
-        "PySide6.QtMultimediaWidgets",
+        "PySide6.QtNetwork",
     ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
+        "PySide6.QtMultimedia", "PySide6.QtMultimediaWidgets",
         # 排除 GUI 不需要的重依赖（它们由系统 Python 提供）
         "torch",
         "torchvision",
@@ -109,6 +109,16 @@ a.binaries = [
         and "pyside6" not in str(entry[1]).replace("\\", "/").casefold()
     )
 ]
+
+# imageio-ffmpeg can contain the same executable under a versioned name
+# and the ffmpeg.exe alias required by Demucs. Keep one canonical binary.
+for entries in (a.datas, a.binaries):
+    tools = [e for e in entries if Path(e[0]).parent.as_posix() == "imageio_ffmpeg/binaries"
+             and Path(e[0]).match("ffmpeg*.exe")]
+    if tools:
+        source = next((e for e in tools if Path(e[0]).name != "ffmpeg.exe"), tools[0])
+        entries[:] = [e for e in entries if e not in tools]
+        entries.append((str(Path(source[0]).with_name("ffmpeg.exe")), source[1], source[2]))
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=None)
 

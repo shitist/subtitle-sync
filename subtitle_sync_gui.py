@@ -11,6 +11,8 @@ import signal
 import subprocess
 import sys
 import threading
+from concurrent.futures import CancelledError
+import managed_runtime
 import time
 from datetime import datetime
 from pathlib import Path
@@ -220,6 +222,9 @@ def _candidate_pythons(include_align: bool = False, include_speech: bool = False
     if override:
         candidates.append((override, "SUBTITLE_SYNC_PYTHON", 100))
 
+    if include_align or include_speech:
+        route = "align" if include_align else "speech"
+        candidates.append((str(managed_runtime.environment(route) / "Scripts" / "python.exe"), "自动安装环境", 95))
     external = os.environ.get("SUBTITLE_SYNC_BACKEND", "").strip() if FROZEN else ""
     project_roots = [APP_DIR, EXE_DIR]
     if external:
@@ -283,10 +288,17 @@ def _candidate_pythons(include_align: bool = False, include_speech: bool = False
 def _probe_python(path: str, source: str, priority: int) -> dict:
     """在独立子进程中检查版本与本工具所需模块。"""
     code = f"""
-import importlib.util, json, sys
+import importlib.util, importlib.metadata, json, sys
 names = {list(PYTHON_MODULES)!r}
 modules = {{name: bool(importlib.util.find_spec(name)) for name in names}}
-print(json.dumps({{'version': list(sys.version_info[:3]), 'modules': modules}}))
+versions = {{}}
+for name in ("transformers", "whisperx", "g2pflow"):
+    if modules.get(name):
+        try:
+            versions[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            pass
+print(json.dumps({{'version': list(sys.version_info[:3]), 'modules': modules, 'versions': versions}}))
 """
     record = {
         "path": path,
@@ -310,6 +322,7 @@ print(json.dumps({{'version': list(sys.version_info[:3]), 'modules': modules}}))
         payload = json.loads(result.stdout.strip().splitlines()[-1])
         record["version"] = payload["version"]
         record["modules"] = payload["modules"]
+        record["versions"] = payload["versions"]
     except Exception as error:
         record["error"] = str(error)
     return record
@@ -324,6 +337,14 @@ def _choose_python(probes: list[dict], required_modules: set[str]) -> dict | Non
         if tuple(version[:2]) < (3, 10):
             continue
         if not all(modules.get(module, False) for module in required_modules):
+            continue
+        versions = probe.get("versions", {})
+        if "g2pflow" in required_modules and versions and (
+                versions.get("g2pflow") != "0.4.0" or
+                ("transformers" in required_modules and versions.get("transformers") != "5.22.1")):
+            continue
+        if "whisperx" in required_modules and versions and (
+                versions.get("whisperx") != "3.8.6" or not versions.get("transformers", "").startswith("4.")):
             continue
         optional_score = sum(bool(modules.get(module)) for module in PYTHON_MODULES)
         usable.append((probe.get("priority", 0), optional_score, tuple(version), probe))
@@ -381,18 +402,6 @@ def _find_alignment_python() -> tuple[dict, list[dict]]:
     if not selected:
         checked = "\n".join(probe["path"] for probe in probes)
         raise RuntimeError(f"歌词对齐专用环境缺少读音组件。\n{checked}\n{_requirements_path(align=True)}")
-    return selected, probes
-
-
-def _find_diagnostic_python(route: str, required_modules: set[str]) -> tuple[dict, list[dict]]:
-    candidates = _candidate_pythons(include_align=route == "align", include_speech=route != "align")
-    probes = [_probe_python(path, source, priority) for path, source, priority in candidates]
-    available = [probe for probe in probes if probe.get("version")]
-    if not available:
-        raise RuntimeError("未找到可运行诊断的 Python。")
-    env_name = ".venv-align" if route == "align" else ".venv-whisperx"
-    preferred = [probe for probe in available if Path(probe["path"]).parent.parent.name.casefold() == env_name]
-    selected = preferred[0] if preferred else _choose_python(available, required_modules) or available[0]
     return selected, probes
 
 
@@ -710,6 +719,7 @@ class PathLineEdit(QLineEdit):
 
 
 class AppSignals(QObject):
+    installRequested = Signal(object)  # Keep the shared response; Signal(dict) copies it.
     output = Signal(str)
     status = Signal(str, str)
     message = Signal(str, str, str)
@@ -748,6 +758,7 @@ class App(QMainWindow):
         self._signals.message.connect(self._display_message)
         self._signals.runningChanged.connect(self._apply_running_state)
         self._signals.result.connect(self._receive_result)
+        self._signals.installRequested.connect(self._confirm_install)
 
         self._build_ui()
         saved_task = self._settings.value("processing/task", "lyrics")
@@ -1746,6 +1757,51 @@ class App(QMainWindow):
         self.elapsed_label.setText("已运行 00:00")
         self._elapsed_timer.start()
 
+    def _confirm_install(self, request):
+        if self._cancel_requested.is_set():
+            request["ready"].set()
+            return
+        route = request["route"]
+        title, size = ("歌词对齐", "约 500–900 MB") if route == "align" else ("语音识别", "约 700 MB–1.5 GB")
+        box = QMessageBox(self)
+        box.setWindowTitle("安装处理组件")
+        box.setText(f"缺少可用的{title}环境。下载并安装后继续当前任务？")
+        box.setInformativeText(f"预计下载{size}，不含首次运行的模型和词典。\n"
+                               f"将安装独立的 Python 3.12 和处理组件，保留现有环境。\n"
+                               f"{managed_runtime.environment(route)}")
+        button = box.addButton("安装并继续", QMessageBox.AcceptRole)
+        box.addButton("取消", QMessageBox.RejectRole)
+        box.exec()
+        request["approved"] = box.clickedButton() == button
+        request["ready"].set()
+        box.deleteLater()
+
+    def _ensure_python(self, config, required):
+        operation = config.get("operation", "process")
+        align = operation == "readings" or "g2pflow" in required
+        try:
+            if operation == "readings":
+                return _find_alignment_python()
+            return _find_python(required)
+        except RuntimeError:
+            if sys.platform != "win32":
+                raise
+        route = "align" if align else "speech"
+        request = {"ready": threading.Event(), "route": route}
+        self._signals.installRequested.emit(request)
+        while not request["ready"].wait(.2):
+            if self._cancel_requested.is_set():
+                raise CancelledError
+        if not request.get("approved") or self._cancel_requested.is_set():
+            raise CancelledError
+        path = managed_runtime.install(
+            route, _requirements_path(align=align, speech=not align), self._cancel_requested,
+            lambda text: self._set_status(text, "working"))
+        probe = _probe_python(path, "自动安装环境", 95)
+        if not _choose_python([probe], required):
+            raise RuntimeError("新环境未通过依赖检查，请查看安装日志。")
+        return probe, [probe]
+
     def _prepare_and_run(self, config: dict) -> None:
         required_modules = _required_modules(config)
         operation = config.get("operation", "process")
@@ -1756,12 +1812,7 @@ class App(QMainWindow):
             context.update(backend_script=str(script), backend_source=source)
             if not script.is_file():
                 raise ValueError(f"未找到后端脚本：{script}")
-            if operation == "readings":
-                selected, probes = _find_alignment_python()
-            elif operation == "doctor":
-                selected, probes = _find_diagnostic_python(config["route"], required_modules)
-            else:
-                selected, probes = _find_python(required_modules)
+            selected, probes = self._ensure_python(config, required_modules)
             context.update(selected_python=selected, python_candidates=probes)
             context["job_results"] = str(LOG_DIR / f"run-{run_id}.result.json")
             config = dict(config, backend_script=script)
@@ -1789,7 +1840,10 @@ class App(QMainWindow):
             if self._cancel_requested.is_set():
                 self._finish_preflight(context, "cancelled", "任务已取消")
                 return
-        except (RuntimeError, ValueError, OSError) as error:
+        except CancelledError:
+            self._finish_preflight(context, "cancelled", "已取消安装")
+            return
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
             self._finish_preflight(context, "preflight_failed", str(error))
             return
 

@@ -17,7 +17,8 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 import subtitle_sync_gui as gui
-from review_audio import ReviewAudio, _ffmpeg_path
+from review_audio import _ffmpeg_path
+import managed_runtime as runtime
 from review_project import import_srt, open_project, save_project
 from subtitle_delivery import plan_output
 from subtitle_review_gui import ReviewDialog, VideoPreview, time_choices, _parse_time
@@ -321,118 +322,131 @@ class GuiV04Tests(unittest.TestCase):
         ], check=True, stderr=subprocess.PIPE)
         return video, signal, rate
 
-    def _wait_until(self, condition, preview=None):
-        deadline = monotonic() + 5
-        while monotonic() < deadline:
-            if condition():
-                return
-            self.application.processEvents()
-            sleep(.02)
-        details = None
-        if preview is not None:
-            details = (preview.position_label.text(), preview._work, preview.player.mediaStatus(),
-                       preview.clip_player.mediaStatus(), preview.clip_player.errorString())
-        self.assertTrue(condition(), details)
+    def test_preview_ignores_obsolete_seek_and_never_plays_if_trim_failed(self):
+        preview = VideoPreview(self.video)
+        self.addCleanup(preview.close)
+        preview.serial = 4
+        preview.selection = (1500, 2200)
+        with patch.object(preview, "_send") as send:
+            preview._apply()
+            commands = [c.args for c in send.call_args_list]
+            self.assertIn(("set_property", "end", "2.200"), commands)
+            self.assertIn(("seek", 1.5, "absolute+exact"), commands)
+            self.assertTrue(any("atrim=start=1.500:end=2.200" in str(c) for c in commands))
+            preview._message({"request_id": 31, "error": "success"})
+            preview._message({"request_id": 45, "error": "error setting option"})
+            preview._message({"request_id": 41, "error": "success"})
+            self.assertTrue(preview.failed)
+            self.assertNotIn(("set_property", "pause", False), [c.args for c in send.call_args_list])
+            with patch.object(preview, "_select") as select:
+                preview.play_button.click()
+                select.assert_called_once_with(1.5, 2.2, True)
 
-    def test_preview_extracts_half_open_original_sample_range(self):
+    def test_preview_timeout_releases_player_and_allows_next_line(self):
+        from unittest.mock import Mock
+        preview = VideoPreview(self.video)
+        self.addCleanup(preview.close)
+        preview.move(-3000, 0)
+        preview.player = Mock()
+        preview.player.poll.return_value = None
+        preview.guard = Mock()
+        preview.guard.excessive.return_value = False
+        preview.selection = (400, 800)
+        preview.deadline = 0
+        preview._poll()
+        self.assertTrue(preview.failed)
+        self.assertIsNone(preview.player)
+        with patch("review_video.threading.Thread") as worker:
+            preview.show_still(1.2)
+            worker.return_value.start.assert_called_once()
+            self.assertEqual(preview.selection, (1200, None))
+            self.assertFalse(preview.failed)
+
+    def test_preview_memory_guard_stops_child(self):
+        from unittest.mock import Mock
+        preview = VideoPreview(self.video)
+        self.addCleanup(preview.close)
+        proc = preview.player = Mock()
+        proc.poll.return_value = None
+        guard = preview.guard = Mock()
+        guard.excessive.return_value = True
+        preview._poll()
+        guard.close.assert_called_once()
+        proc.kill.assert_called_once()
+        self.assertTrue(preview.failed)
+        self.assertIsNone(preview.player)
+        preview.move(-3000, 0)
+        with patch("review_video.threading.Thread") as worker:
+            preview.show_still(.5)
+            preview.listen(.5, .8)
+            worker.assert_not_called()
+            self.assertFalse(preview.play_button.isEnabled())
+
+    @unittest.skipUnless(os.getenv("SUBTITLE_TEST_MPV"), "requires a verified local mpv and Windows desktop")
+    def test_preview_audio_boundaries_and_process_exit(self):
+        import review_video
         video, signal, rate = self._preview_fixture()
-        audio = ReviewAudio(video)
-        self.addCleanup(audio.close)
-        clip = audio.prepare(.24995, .30001).result(timeout=10)
-        with wave.open(str(clip.path), "rb") as source:
-            self.assertEqual(source.getframerate(), rate)
-            self.assertEqual(source.getnframes(), 2403)
-            samples = struct.unpack("<2403h", source.readframes(2403))
-        self.assertEqual(samples, (0, 0, *signal[:2401]))
-        self.assertEqual(clip.start, 11998 / rate)
-
-    def test_preview_rapid_switch_and_replay_use_only_latest_clip(self):
-        video, signal, _ = self._preview_fixture()
+        output = self.root / "captured.wav"
+        popen = subprocess.Popen
+        def start(args, **kwargs):
+            return popen([*args, "--ao=pcm", "--audio-format=s16", "--ao-pcm-file="+str(output)], **kwargs)
         preview = VideoPreview(video)
         self.addCleanup(preview.close)
-        preview._load_player()
-        preview.audio.setMuted(True)
-        self.assertIsNone(preview.player.audioOutput())
-        preview.listen(.30, .90)
-        preview.listen(.50001, .85001)
-        self._wait_until(lambda: preview.clip_player.isPlaying(), preview)
-        self.assertTrue(preview.player.isPlaying())
-        self.assertGreaterEqual(preview.player.position(), 500)
-        clip_path = Path(preview.clip_player.source().toLocalFile())
-        with wave.open(str(clip_path), "rb") as source:
-            self.assertEqual(source.getnframes(), 16800)
-            samples = struct.unpack("<16800h", source.readframes(16800))
-        self.assertEqual(samples, tuple(signal[12001:28801]))
-        self.assertEqual(preview._video_position(0), 500)
-        status = preview.clip_player.MediaStatus.EndOfMedia
-        self._wait_until(lambda: preview.clip_player.mediaStatus() == status, preview)
-        self.assertFalse(preview.player.isPlaying())
-        preview.play_button.click()
-        self._wait_until(lambda: preview.clip_player.isPlaying(), preview)
-        self.assertEqual(Path(preview.clip_player.source().toLocalFile()), clip_path)
-        self._wait_until(lambda: preview.clip_player.mediaStatus() == status, preview)
-        preview.close()
-        self._wait_until(lambda: not clip_path.parent.exists())
+        def wait(condition):
+            deadline = monotonic()+10
+            while not condition() and monotonic()<deadline:
+                self.application.processEvents()
+                sleep(.01)
+            self.assertTrue(condition(), preview.position_label.text())
+        with patch.object(review_video, "ensure_tool", return_value=os.environ["SUBTITLE_TEST_MPV"]), \
+                patch.object(review_video.subprocess, "Popen", side_effect=start):
+            preview.move(-3000,0)
+            preview.show_still(.325, "歌词")
+            wait(lambda: preview.last_ms is not None)
+            proc = preview.player
+            preview.listen(.20,.40)
+            preview.listen(.325,.893)
+            wait(lambda: preview.finished)
+            self.assertIs(proc, preview.player)
+            preview._send("quit")
+            wait(lambda: proc.poll() is not None)
+            preview.close()
+        with wave.open(str(output),"rb") as source:
+            n=source.getnframes()
+            self.assertLessEqual(abs(n-round(.568*rate)), 1)
+            self.assertEqual(struct.unpack("<8h",source.readframes(8)), tuple(signal[3600:3608]))
 
-    def test_preview_waits_for_requested_frame_and_never_seeks_while_playing(self):
-        video, _, _ = self._preview_fixture()
-        frames = []
+    def test_install_decline_and_resume(self):
+        import threading
+        from concurrent.futures import CancelledError
+        from unittest.mock import Mock
+        dummy = Mock()
+        dummy._cancel_requested = threading.Event()
+        config = dict(operation="process")
+        probe = dict(path="private", version=[3,12,0], modules={"g2pflow":True})
+        def answer(request):
+            request["approved"] = approve
+            request["ready"].set()
+        dummy._signals = gui.AppSignals()
+        dummy._signals.installRequested.connect(answer)
+        with patch.object(gui, "_find_python", side_effect=RuntimeError), \
+                patch.object(runtime, "install", return_value="private") as install, \
+                patch.object(gui, "_probe_python", return_value=probe), patch.object(gui.sys, "platform", "win32"):
+            approve=False
+            with self.assertRaises(CancelledError):
+                gui.App._ensure_python(dummy,config,{"g2pflow"})
+            install.assert_not_called()
+            approve=True
+            self.assertEqual(gui.App._ensure_python(dummy,config,{"g2pflow"})[0],probe)
+            self.assertEqual(install.call_args.args[0],"align")
 
-        class DelayedPreview(VideoPreview):
-            def _frame_ready(self, frame):
-                if frame.isValid():
-                    frames.append(frame)
-
-        preview = DelayedPreview(video)
-        self.addCleanup(preview.close)
-        preview._load_player()
-        preview.audio.setMuted(True)
-        preview._video_timeout.setInterval(10_000)
-        preview.listen(.30, .90)
-        self._wait_until(lambda: any(f.startTime() <= 300000 <= f.endTime() for f in frames), preview)
-        old = next(f for f in frames if f.startTime() <= 300000 <= f.endTime())
-        preview.listen(.80, 1.40)
-        self._wait_until(lambda: any(f.startTime() <= 800000 <= f.endTime() for f in frames)
-                         and preview.clip_player.mediaStatus() == preview.clip_player.MediaStatus.LoadedMedia,
-                         preview)
-        VideoPreview._frame_ready(preview, old)
-        self.assertFalse(preview.clip_player.isPlaying())
-        self.assertFalse(preview.player.isPlaying())
-        current = next(f for f in frames if f.startTime() <= 800000 <= f.endTime())
-        with patch.object(preview.player, "setPosition", wraps=preview.player.setPosition) as seek:
-            VideoPreview._frame_ready(preview, current)
-            self._wait_until(lambda: preview.clip_player.isPlaying(), preview)
-            self.assertTrue(preview.player.isPlaying())
-            self.assertFalse(preview._video_timeout.isActive())
-            preview._position_changed(500)
-            preview.play_button.click()
-            self.assertFalse(preview.player.isPlaying())
-            preview.play_button.click()
-            self.assertTrue(preview.player.isPlaying())
-            seek.assert_not_called()
-
-    def test_preview_video_timeout_keeps_exact_audio_and_cancels_cleanly(self):
-        video, _, _ = self._preview_fixture()
-        class MissingFramePreview(VideoPreview):
-            def _frame_ready(self, frame):
-                pass
-
-        preview = MissingFramePreview(video)
-        self.addCleanup(preview.close)
-        preview._load_player()
-        preview.audio.setMuted(True)
-        preview._video_timeout.setInterval(80)
-        preview.listen(.3, .9)
-        self._wait_until(lambda: preview.clip_player.isPlaying(), preview)
-        self.assertIn("仅音频", preview.position_label.text())
-        self.assertFalse(preview.player.isPlaying())
-        with wave.open(str(preview._clip.path), "rb") as source:
-            self.assertEqual(source.getnframes(), 28800)
-        preview.listen(.5, 1.2)
-        preview.pause()
-        self._wait_until(lambda: preview._work is None, preview)
-        self.assertFalse(preview._video_timeout.isActive())
-        self.assertFalse(preview.clip_player.isPlaying())
+    def test_component_bad_digest_is_not_published(self):
+        import io, threading
+        with patch.object(runtime, "ROOT", self.root), \
+                patch.object(runtime.urllib.request, "urlopen", return_value=io.BytesIO(b"broken")):
+            with self.assertRaisesRegex(RuntimeError,"校验失败"):
+                runtime.ensure_tool(runtime.MPV,threading.Event(),lambda s:None)
+            self.assertFalse(runtime.tool_path(runtime.MPV).exists())
 
 
 if __name__ == "__main__":

@@ -6,16 +6,16 @@ import math
 from copy import deepcopy
 from pathlib import Path
 
-from PySide6.QtCore import QTimer, QUrl, Qt, QSignalBlocker, Signal
+from PySide6.QtCore import QTimer, Qt, QSignalBlocker
 from PySide6.QtGui import QShortcut, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QListWidget, QListWidgetItem, QSizePolicy, QFrame, QDialog, QDialogButtonBox, QFileDialog,
     QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit,
     QPushButton, QScrollArea, QStackedWidget, QToolButton, QSplitter, QVBoxLayout, QWidget,
 )
-from studio_ui import LyricDelegate, MenuButton, VideoCanvas, decorate
+from studio_ui import LyricDelegate, MenuButton, decorate
 from studio_waveform import Waveform, timestamp
-from review_audio import ReviewAudio
+from review_video import VideoPreview
 from subtitle_delivery import OutputPlan
 from review_project import edit_timing, fit_neighbors, interval_ms, pronunciation_lines, update_alerts
 
@@ -74,250 +74,6 @@ class DetailsDialog(QDialog):
             lambda: QApplication.clipboard().setText(details))
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
-
-
-class VideoPreview(QWidget):
-    """只播放截取的音轨，原片播放器用于同步画面。"""
-
-    position = Signal(int)
-
-    def __init__(self, path: Path, parent=None):
-        super().__init__(parent)
-        self.path = path
-        self.player = None
-        self.still = None
-        self._review_audio = None
-        self._work = None
-        self._request = None
-        self._clip = None
-        self._autoplay = False
-        self._target_ms = None
-        self._seeking = False
-        self._audio_only = False
-        self._video_timeout = QTimer(self)
-        self._video_timeout.setSingleShot(True)
-        self._video_timeout.setInterval(3000)
-        self._video_timeout.timeout.connect(self._use_audio_only)
-        self._poll = QTimer(self)
-        self._poll.setInterval(20)
-        self._poll.timeout.connect(self._collect_clip)
-        self.layout_box = QVBoxLayout(self)
-        self.layout_box.setContentsMargins(0, 0, 0, 0)
-        self.hide()
-
-    def _load_player(self) -> None:
-        from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
-
-        self.video_widget = VideoCanvas(self)
-        self.video_widget.setMinimumSize(100, 120)
-        self.video_widget.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
-        self.layout_box.addWidget(self.video_widget, 1)
-        actions = QHBoxLayout()
-        self.play_button = QPushButton("播放 / 暂停")
-        self.play_button.setObjectName("quietButton")
-        self.play_button.setAutoDefault(False)
-        self.play_button.setEnabled(False)
-        self.play_button.clicked.connect(self._toggle_playing)
-        actions.addWidget(self.play_button)
-        self.position_label = _text_label()
-        actions.addWidget(self.position_label, 1)
-        self.layout_box.addLayout(actions)
-        self.player = QMediaPlayer(self)
-        self.clip_player = QMediaPlayer(self)
-        self.audio = QAudioOutput(self)
-        self.clip_player.setAudioOutput(self.audio)
-        self.player.setVideoSink(self.video_widget.sink)
-        self.video_widget.sink.videoFrameChanged.connect(
-            self._frame_ready, Qt.ConnectionType.QueuedConnection)
-        self.player.mediaStatusChanged.connect(self._start_when_ready, Qt.ConnectionType.QueuedConnection)
-        self.player.seekableChanged.connect(self._start_when_ready, Qt.ConnectionType.QueuedConnection)
-        self.clip_player.mediaStatusChanged.connect(self._start_when_ready, Qt.ConnectionType.QueuedConnection)
-        self.clip_player.playbackStateChanged.connect(self._sync_video)
-        self.clip_player.positionChanged.connect(self._position_changed)
-        self.clip_player.errorOccurred.connect(self._clip_error)
-
-    def show_still(self, start, caption="", size=None):
-        self.pause()
-        if self.player is None:
-            self._load_player()
-        self.show()
-        self.video_widget.show()
-        self.video_widget.caption = caption
-        self.video_widget.relative_size = size or 17.6
-        self.video_widget.update()
-        self.still = round((start or 0)*1000)
-        if self.player.source().isEmpty():
-            self.player.setSource(QUrl.fromLocalFile(str(self.path.resolve())))
-        self._start_when_ready()
-
-    def listen(self, start: float, end: float) -> None:
-        if self.player is None:
-            self._load_player()
-        self.show()
-        self.pause()
-        if end is None or not (math.isfinite(start) and math.isfinite(end) and 0 <= start < end):
-            self.position_label.setText("请选择有效的开始和结束时间。")
-            return
-        if self._review_audio is None:
-            self._review_audio = ReviewAudio(self.path)
-        if self.player.source().isEmpty():
-            self.player.setSource(QUrl.fromLocalFile(str(self.path.resolve())))
-        self._request = (start, end)
-        self._prepare_clip()
-        self._prime_video(round(start * 1000))
-
-    def _prepare_clip(self) -> None:
-        if self._work is None and self._request is not None:
-            self._work = (self._request, self._review_audio.prepare(*self._request))
-            self._poll.start()
-
-    def _collect_clip(self) -> None:
-        if self._work is None:
-            return
-        requested, future = self._work
-        if not future.done():
-            return
-        self._work = None
-        self._poll.stop()
-        try:
-            clip = future.result()
-        except (OSError, ValueError, RuntimeError) as error:
-            if self._request == requested:
-                self._clip_error(None, str(error))
-        else:
-            if self._request == requested:
-                self._request = None
-                self._clip = clip
-                self.clip_player.setSource(QUrl.fromLocalFile(str(clip.path)))
-            else:
-                self._review_audio.discard(clip)
-        self._prepare_clip()
-
-    def _prime_video(self, target_ms: int) -> None:
-        self._autoplay = True
-        self._target_ms = target_ms
-        self._seeking = False
-        self._audio_only = False
-        self.video_widget.show()
-        self.play_button.setEnabled(False)
-        self.position_label.setText("正在准备试听…")
-        self._video_timeout.start()
-        self._start_when_ready()
-
-    def _start_when_ready(self, *_args) -> None:
-        if not self._autoplay:
-            if self.still is not None and self.player.isSeekable():
-                target, self.still = self.still, None
-                self.player.setPosition(target)
-                self.player.pause()
-            return
-        status = self.clip_player.MediaStatus
-        if self._target_ms is not None:
-            video_status = self.player.mediaStatus()
-            if video_status in (status.NoMedia, status.LoadingMedia):
-                return
-            if video_status == status.InvalidMedia or not self.player.hasVideo():
-                self._use_audio_only()
-            elif not self._seeking and self.player.isSeekable():
-                # position() changes immediately. A decoded frame is the readiness signal.
-                self._seeking = True
-                self.player.setPosition(self._target_ms)
-                self.player.pause()
-            return
-        if self._clip is not None and self.clip_player.mediaStatus() in (status.LoadedMedia, status.BufferedMedia):
-            self._autoplay = False
-            self.play_button.setEnabled(True)
-            self._position_changed(self.clip_player.position())
-            self.clip_player.play()
-
-    def _frame_ready(self, frame) -> None:
-        if self._target_ms is None or not self._seeking or not frame.isValid():
-            return
-        # Ignore queued frames from a previous selection. Qt timestamps are in microseconds.
-        target = self._target_ms * 1000
-        start, end = frame.startTime(), frame.endTime()
-        if end <= start:
-            end = start + 50_000
-        if start < 0 or not start - 1000 <= target <= end + 1000:
-            return
-        self._video_timeout.stop()
-        self._target_ms = None
-        self._seeking = False
-        self._start_when_ready()
-
-    def _use_audio_only(self) -> None:
-        if self._target_ms is None:
-            return
-        self._video_timeout.stop()
-        self._target_ms = None
-        self._seeking = False
-        self._audio_only = True
-        self.video_widget.hide()
-        self._start_when_ready()
-
-    def _sync_video(self, *_args) -> None:
-        if self._clip is not None and self.clip_player.isPlaying() and not self._audio_only:
-            self.player.play()
-        elif self.player.isPlaying():
-            self.player.pause()
-
-    def _video_position(self, clip_position: int) -> int:
-        return round(self._clip.start * 1000) + clip_position
-
-    def _position_changed(self, position: int) -> None:
-        if self._clip is not None:
-            target = self._video_position(position)
-            self.position.emit(target)
-            prefix = "仅音频  " if self._audio_only else ""
-            self.position_label.setText(prefix + _display_time(target / 1000.0))
-
-    def _clip_error(self, _error, message: str) -> None:
-        self._request = None
-        self._autoplay = False
-        self._target_ms = None
-        self._video_timeout.stop()
-        self.play_button.setEnabled(False)
-        self.position_label.setText(message)
-
-    def _toggle_playing(self) -> None:
-        if self._clip is None:
-            return
-        if self.clip_player.isPlaying():
-            self.clip_player.pause()
-        elif self.clip_player.mediaStatus() == self.clip_player.MediaStatus.EndOfMedia:
-            self.clip_player.setPosition(0)
-            self._prime_video(self._video_position(0))
-        else:
-            self.clip_player.play()
-
-    def pause(self) -> None:
-        self.still = None
-        if self.player is not None:
-            self._request = None
-            self._autoplay = False
-            self._target_ms = None
-            self._seeking = False
-            self._video_timeout.stop()
-            clip, self._clip = self._clip, None
-            self.clip_player.stop()
-            self.clip_player.setSource(QUrl())
-            if self.player.isPlaying():
-                self.player.pause()
-            self.play_button.setEnabled(False)
-            self.position_label.clear()
-            if clip is not None:
-                self._review_audio.discard(clip)
-
-    def hideEvent(self, event) -> None:
-        self.pause()
-        if self._review_audio is not None:
-            self._poll.stop()
-            self._work = None
-            self._review_audio.close()
-            self._review_audio = None
-        if self.player is not None:
-            self.player.setSource(QUrl())
-        super().hideEvent(event)
 
 
 def time_choices(row):
@@ -433,7 +189,7 @@ class ReviewDialog(QDialog):
         detail = QVBoxLayout(self.editor)
         detail.setContentsMargins(16, 12, 16, 10)
         detail.setSpacing(7)
-        self.preview = VideoPreview(Path(config["video"]), self)
+        self.preview = VideoPreview(Path(config["video"]), self, font=config.get("subtitle_font"))
         detail.addWidget(self.preview, 1)
         self.context = _text_label()
         self.context.setObjectName("sectionTitle")
@@ -648,7 +404,7 @@ class ReviewDialog(QDialog):
     def _still(self):
         if self.isVisible() and self.has_report and self._editing_line in self.rows:
             row = self.rows[self._editing_line]
-            self.preview.show_still(row.get("start"), row["text"], self.config.get("subtitle_size"))
+            self.preview.show_still(row.get("start"), row["text"], self.config.get("subtitle_size"), row.get("end"))
 
     def keyPressEvent(self, event):
         if (event.key() in (Qt.Key_Up, Qt.Key_Down) and not event.modifiers()
@@ -889,10 +645,9 @@ class ReviewDialog(QDialog):
         try:
             self._still_timer.stop()
             # Use exactly the same milliseconds as the visible interval and SRT.
+            self.preview.caption = self.rows[self._editing_line]["text"]
+            self.preview.size_hint = self.config.get("subtitle_size") or self.preview.default_size
             self.preview.listen(round(start * 1000) / 1000, round(end * 1000) / 1000)
-            if self.preview.player:
-                self.preview.video_widget.caption = self.rows[self._editing_line]["text"]
-                self.preview.video_widget.relative_size = self.config.get("subtitle_size") or 17.6
         except (ImportError, OSError, RuntimeError) as error:
             QMessageBox.warning(self, "无法播放原片", str(error))
 

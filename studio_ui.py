@@ -228,48 +228,6 @@ class SubtitleSize(QDoubleSpinBox):
         p.drawLine(x-3, 3*y, x+3, 3*y)
 
 
-class VideoCanvas(QWidget):
-    """Paint the latest decoded frame and the selected translation together."""
-    def __init__(self, parent):
-        super().__init__(parent)
-        from PySide6.QtMultimedia import QVideoSink
-        self.sink = QVideoSink(self)
-        self.sink.videoFrameChanged.connect(self.update_frame)
-        self.caption = ""
-        self.relative_size = 17.6
-
-    def update_frame(self, _):
-        self.update()
-
-    def paintEvent(self, event):
-        from PySide6.QtMultimedia import QVideoFrame
-        p = QPainter(self)
-        p.fillRect(self.rect(), QColor("#0d0e13"))
-        frame = self.sink.videoFrame()
-        if not frame.isValid():
-            return
-        options = QVideoFrame.PaintOptions()
-        options.aspectRatioMode = Qt.KeepAspectRatio
-        options.backgroundColor = QColor("#0d0e13")
-        frame.paint(p, self.rect(), options)
-        if not self.caption:
-            return
-        size = frame.size().scaled(self.size(), Qt.KeepAspectRatio)
-        font = QFont(QApplication.font())
-        font.setPixelSize(max(12, round(size.height()*self.relative_size/288)))
-        font.setWeight(QFont.DemiBold)
-        p.setFont(font)
-        width = max(1, size.width()-20)
-        rect = self.rect().adjusted((self.width()-width)//2, 0, -(self.width()-width)//2,
-                                    -(self.height()-size.height())//2-10)
-        flags = Qt.AlignBottom | Qt.AlignHCenter | Qt.TextWordWrap
-        p.setPen(Qt.black)
-        for x,y in ((-1,-1),(1,-1),(-1,1),(1,1),(0,2)):
-            p.drawText(rect.translated(x,y), flags, self.caption)
-        p.setPen(Qt.white)
-        p.drawText(rect, flags, self.caption)
-
-
 class Poster(QWidget):
     browse = Signal()
     dropped = Signal(list)
