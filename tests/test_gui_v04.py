@@ -47,6 +47,45 @@ class GuiV04Tests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_review_count_tracks_saved_changes_only_for_current_result(self):
+        app = gui.App()
+        self.addCleanup(app.close)
+        app.video_edit.setText(str(self.video))
+        app.lyrics_edit.setText(str(self.lyrics))
+        app.output_edit.setText(str(self.plan.video))
+        self.plan.prepare()
+        self.plan.srt.touch()
+        rows = open_project(self.lyrics, self.plan.video)["rows"]
+        lines = [dict(line_id=i, start=i, end=i+.2, flags=["missing_edge_phoneme"]) for i in range(3)]
+        self.plan.report.write_text(json.dumps(dict(subtitles=rows, acoustic_alignment=dict(lines=lines))),
+                                    encoding="utf-8")
+        app._show_output(dict(status="success", outputs=dict(srt=self.plan.srt, report=self.plan.report)),
+                         dict(self.config, status="completed"))
+        def check(count):
+            self.assertIn(f"{count} 句待检查", app.status_label.text())
+        check(3)
+        app.review_btn.click()
+        dialog = app._review_window
+        self.addCleanup(dialog.close)
+        dialog.table.setCurrentRow(0)
+        dialog.save_btn.click()
+        check(2)
+        dialog.undo_btn.click()
+        check(3)
+        dialog.redo_btn.click()
+        check(2)
+        dialog.only_alerts.setChecked(True)
+        dialog.table.setCurrentRow(0)
+        dialog.end_edit.setText("00:01.400")
+        dialog.save_btn.click()
+        check(1)
+        dialog.table.setCurrentRow(0)
+        dialog._adopt(dict(start=2., end=2.4, label="TIFA"))
+        check(0)
+        app.output_edit.setText(str(self.root / "other.mp4"))
+        dialog.undo_btn.click()
+        self.assertNotIn("待检查", app.status_label.text())
+
     def test_webm_selection_and_desktop_tools(self):
         app = gui.App()
         self.addCleanup(app.close)

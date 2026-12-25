@@ -742,6 +742,7 @@ class App(QMainWindow):
         self._close_when_finished = False
         self._active_result_callback = None
         self._review_window = None
+        self._review_result_key = None
         self._last_batch_config = None
         self._last_batch_results = None
         self._started_monotonic = 0.0
@@ -1438,10 +1439,24 @@ class App(QMainWindow):
                 self._review_window = None
         self._start_processing(config)
 
+    @staticmethod
+    def _review_key(config):
+        return tuple(Path(config[k]).absolute() for k in ("lyrics", "output"))
+
+    def _show_review_count(self, rows):
+        alerts = sum(r["risk"] >= 2 for r in rows)
+        self.status_label.setText(f"已完成  ·  {len(rows)} 句  ·  {alerts} 句待检查")
+
+    def _save_review(self, project, config):
+        from review_project import save_project
+        save_project(project, config["output"])
+        if not self.running and self._review_result_key == self._review_key(config):
+            self._show_review_count(project["rows"])
+
     def _show_review(self) -> None:
         if self.running:
             return
-        from review_project import import_srt, open_project, save_project
+        from review_project import import_srt, open_project
 
         try:
             config = self._collect_config()
@@ -1458,7 +1473,7 @@ class App(QMainWindow):
                         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                         QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
                     return
-                save_project(project, config["output"])
+                self._save_review(project, config)
         except (OSError, ValueError) as error:
             DetailsDialog("歌词检查", "请核对歌词文件。", str(error), self).exec()
             return
@@ -1468,7 +1483,7 @@ class App(QMainWindow):
         self._review_window = ReviewDialog(
             project, config,
             {
-                "save": lambda updated, cfg: save_project(updated, cfg["output"]),
+                "save": self._save_review,
                 "import": import_srt,
                 "readings": self._read_project_readings,
                 "export": self._export_project,
@@ -1580,6 +1595,7 @@ class App(QMainWindow):
             self._display_message("error", "无法管理缓存", str(error))
 
     def _clear_result(self, *_):
+        self._review_result_key = None
         self.open_output.hide()
         self.open_folder.hide()
         if not self.running:
@@ -1641,8 +1657,8 @@ class App(QMainWindow):
                                        conflicts=[])
                 rows = project["rows"]
                 if any(r.get("acoustic") for r in rows):
-                    alerts = sum(r["risk"] >= 2 for r in rows)
-                    self.status_label.setText(f"已完成  ·  {len(rows)} 句  ·  {alerts} 句待检查")
+                    self._review_result_key = self._review_key(context)
+                    self._show_review_count(rows)
             except (OSError, ValueError, KeyError) as error:
                 self._append_log(str(error))
 

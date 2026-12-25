@@ -174,6 +174,37 @@ def _consensus_adjustment(reasons, score, shift, expands, movement, soft_hits, s
     return score - sum(penalties[r] for r in set(reasons))
 
 
+def _prefer_complete_onset(candidate, contexts, baseline):
+    """Reconsider a delayed first word only when the competing crops lack a reliable onset."""
+    if (candidate["source"] != "grouped" or candidate["reasons"] != ["insufficient_contraction_support"]
+            or candidate["position"] <= baseline or candidate["coverage"] < .85):
+        return False
+    phone, word = candidate["phone"], candidate["word_evidence"]
+    if (not word or word["phones"] < 2 or word["supported"] != word["phones"]
+            or phone["margin"] < .16 or phone["end"] - phone["start"] < .025):
+        return False
+    # Preserve credible audio in the discarded interval, including weak CTC hits.
+    edge, move = candidate["edge_support"], candidate["movement_support"]
+    if (not edge or edge["edge_letter_frames"] < 2 or not move or not move["frames"]
+            or max(move["edge_letter_frames"], candidate["soft_edge_frames"]) >= .18 * move["frames"]):
+        return False
+    modes = set()
+    for attempt in contexts:
+        rival = attempt.get("start")
+        if not rival or rival.get("missing") or attempt.get("error"):
+            continue
+        if (rival["word"] != phone["word"] or rival.get("score") is None or rival.get("margin") is None
+                or _phone_supported(rival) or rival["score"] >= phone["score"]
+                or rival["margin"] >= phone["margin"]):
+            return False
+        # The same one-frame hit at a shared ownership limit is not independent corroboration.
+        bounds = attempt.get("ownership")
+        if (bounds and abs(rival["start"] - bounds[0]) <= EDGE_SLOP
+                and rival["end"] - rival["start"] <= .013 and rival["start"] <= baseline + EDGE_SLOP):
+            modes.add(attempt.get("mode"))
+    return {"isolated", "wider_context"} <= modes
+
+
 def _rank_boundary(side, base, phones, row, contexts, evidence, roman, bounds, overlap):
     old = getattr(base, side)
     original, sources = _edge_sources(side, base, phones, row, contexts, overlap)
@@ -267,6 +298,13 @@ def _rank_boundary(side, base, phones, row, contexts, evidence, roman, bounds, o
         })
     detail["alternatives"].sort(key=lambda candidate: candidate["score"], reverse=True)
     usable = next((option for option in detail["alternatives"] if not option["reasons"]), None)
+    if side == "start" and usable is None:
+        for option in detail["alternatives"]:
+            if _prefer_complete_onset(option, contexts, old):
+                option["outweighed"], option["reasons"] = option["reasons"], []
+                option["decision"] = "complete_word_over_clipped_onsets"
+                usable = option
+                break
     best = usable or next(iter(detail["alternatives"]), None)
     if best:
         detail.update(hypothesis=best["position"], source=best["source"], reasons=best["reasons"],

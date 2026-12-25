@@ -29,6 +29,28 @@ def attempts(start, end):
 
 
 class EndpointTests(unittest.TestCase):
+    def test_complete_word_can_replace_clipped_onsets_but_not_credible_audio(self):
+        base = LineSpan(0, 9., 13., "coarse")
+        phones = [dict(edge("a", 10.1, 10.15), score=.21),
+                  edge("t", 10.15, 10.3), edge("s", 12.9, 13., word="last")]
+        views = attempts(9., 13.)
+        for view, mode in zip(views, ("isolated", "wider_context")):
+            view.update(mode=mode, ownership=[8.8, 13.5],
+                        start=dict(edge("a", 8.79, 8.8), score=-.2, margin=.05))
+        evidence = Mock()
+        def counts(a, b, letters):
+            return dict(frames=55, voiced_frames=18, edge_letter_frames=2)
+        evidence.interval.side_effect = counts
+        line, report = self.merge(base, phones, views, evidence)
+        self.assertEqual(line.start, 10.1)
+        self.assertEqual(report["start"]["alternatives"][0]["outweighed"],
+                         ["insufficient_contraction_support"])
+        for change in (dict(ownership=[8.1, 13.5]), dict(start=edge("a", 9., 9.08))):
+            self.assertEqual(self.merge(base, phones, [views[0], {**views[1], **change}], evidence)[0].start, 9.)
+        evidence.interval.side_effect = None
+        evidence.interval.return_value = dict(frames=55, voiced_frames=40, edge_letter_frames=20)
+        self.assertEqual(self.merge(base, phones, views, evidence)[0].start, 9.)
+
     def merge(self, coarse, original, views, evidence=None, *, neighbors=(), overlap=()):
         lines, reports = merge_acoustic_edges(
             [*neighbors, coarse], [LineSpan(coarse.line_id, None, None, "unresolved", .95)],

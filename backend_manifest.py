@@ -5,7 +5,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 MANIFEST = "backend-manifest.json"
 BACKEND_FILES = (
     "subtitle_sync.py", "asr_models.py", "speech_catalog.py", "speech_subtitles.py",

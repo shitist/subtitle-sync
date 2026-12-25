@@ -4,7 +4,7 @@
 
 ## 下载与启动
 
-**[下载 Windows 版 SubtitleSync-v0.5.0.exe](https://github.com/shitist/subtitle-sync/releases/download/v0.5.0/SubtitleSync-v0.5.0.exe)** · [查看发布记录](https://github.com/shitist/subtitle-sync/releases)
+**[下载 Windows 版 SubtitleSync-v0.5.1.exe](https://github.com/shitist/subtitle-sync/releases/download/v0.5.1/SubtitleSync-v0.5.1.exe)** · [查看发布记录](https://github.com/shitist/subtitle-sync/releases)
 
 下载 EXE 后双击启动，无需下载源码或预装 Python。EXE 已内置 FFmpeg。
 
